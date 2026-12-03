@@ -25,3 +25,6 @@ assets/samples/
 # Compiled from data/shaders by the build
 data/shaders/**/*.spv
 data/shaders/**/*.spv.d
+
+# Originals Weave keeps when it refreshes project files
+.weave-refresh-backups/

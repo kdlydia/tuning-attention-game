@@ -1,7 +1,9 @@
 //! The assets window: the model and Alembic files under the game's `assets/` folder.
 //! Click one to load it into the scene, where it stands in the game view, and right-click
 //! it to take the copy loaded last back out. A row shows how many copies are in the scene,
-//! read from the scene itself, so assets loaded some other way count too.
+//! read from the scene itself, so assets loaded some other way count too. The last row
+//! saves the scene into the game's `data/scene`, which the game and the editor load when
+//! they start.
 
 use crate::ui::{self, row_bounds, Column, Row};
 use forma::{Surface, Text};
@@ -10,13 +12,15 @@ use std::path::{Path, PathBuf};
 /// What the scene can load: Assimp's common formats and Alembic.
 const EXTENSIONS: [&str; 6] = ["glb", "gltf", "fbx", "obj", "dae", "abc"];
 const WINDOW: (u32, u32) = (520, 640);
-const ROWS: usize = 14;
+const ROWS: usize = 13;
 const LIST: Column = Column { x_min: -0.95, x_max: 0.95, top: 0.78, pitch: 0.12, height: 0.10 };
+const SAVE_LABEL: &str = "save the scene";
 
 pub struct AssetsWindow {
     _surface: Surface,
     title: Text,
     rows: Vec<Row>,
+    save: Row,
     root: PathBuf,
     files: Vec<PathBuf>,
 }
@@ -33,7 +37,10 @@ impl AssetsWindow {
                 Row::add(&surface, &format!("asset_{i}"), min, max, WINDOW)
             })
             .collect();
-        let mut window = AssetsWindow { _surface: surface, title, rows, root, files: Vec::new() };
+        let (save_min, save_max) = row_bounds(&LIST, ROWS);
+        let save = Row::add(&surface, "save_scene", save_min, save_max, WINDOW);
+        save.set(SAVE_LABEL, ui::TEXT, ui::ROW);
+        let mut window = AssetsWindow { _surface: surface, title, rows, save, root, files: Vec::new() };
         window.refresh();
         Ok(window)
     }
@@ -45,6 +52,21 @@ impl AssetsWindow {
     /// The element ids of the rows, in order.
     pub fn row_ids(&self) -> Vec<u32> {
         self.rows.iter().map(Row::id).collect()
+    }
+
+    /// The element id of the save row.
+    pub fn save_id(&self) -> u32 {
+        self.save.id()
+    }
+
+    /// Save the scene, and say on the save row how it went.
+    pub fn save(&self) {
+        let label = match scene::save() {
+            Some(1) => format!("{SAVE_LABEL}: saved 1 asset"),
+            Some(count) => format!("{SAVE_LABEL}: saved {count} assets"),
+            None => format!("{SAVE_LABEL}: could not save, see the log"),
+        };
+        self.save.set(&label, ui::TEXT, ui::ROW);
     }
 
     /// Look at the folder again and redraw the list.

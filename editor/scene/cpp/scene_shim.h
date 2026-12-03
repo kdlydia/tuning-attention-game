@@ -40,5 +40,6 @@ void set_loop(std::size_t asset, bool looping);
 PlayerState state(std::size_t asset);
 std::int64_t selected();
 void select(std::int64_t asset);
+std::int64_t save_scene();
 
 }

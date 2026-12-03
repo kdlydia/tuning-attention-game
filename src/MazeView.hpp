@@ -138,10 +138,17 @@ public:
     [[nodiscard]] const std::shared_ptr<MayaFlux::Core::Window>& window() const { return m_window; }
 
     /** @brief The camera's viewpoint, for anything else drawn in this window. */
-    [[nodiscard]] const std::shared_ptr<MayaFlux::Memory::OwnedCell<MayaFlux::Kinesis::Viewpoint>>& view() const
+    [[nodiscard]] const View& view() const { return m_camera->view(); }
+
+    /** @brief Also draw the floor and the walls into another window, from its own view. */
+    void also_show_in(const Viewer& viewer) const
     {
-        return m_camera->view();
+        viewer.show(m_floor, MayaFlux::Portal::Graphics::CullMode::BACK);
+        viewer.show(m_walls, MayaFlux::Portal::Graphics::CullMode::BACK);
     }
+
+    /** @brief The width of the maze's longer side when it was opened, in metres. */
+    [[nodiscard]] float span() const { return m_span; }
 
     /** @brief The middle of the floor cell nearest the maze's centre, at floor height, or the centre if every cell is a wall. */
     [[nodiscard]] glm::vec3 floor_near_center() const
@@ -201,6 +208,7 @@ private:
     Layer m_floor;
     Layer m_walls;
     std::shared_ptr<Camera> m_camera;
+    float m_span {};
 
     bool build(const Maze& maze)
     {
@@ -226,6 +234,7 @@ private:
         m_maze = maze;
 
         const float span = static_cast<float>(std::max(maze.rows, maze.cols)) * cell;
+        m_span = span;
         const MayaFlux::Kinesis::NavigationConfig camera {
             .initial_eye = { 0.0F, span * 0.7F, span * 0.75F },
             .initial_target = { 0.0F, 0.0F, 0.0F },

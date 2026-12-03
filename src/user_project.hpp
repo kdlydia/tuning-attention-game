@@ -30,21 +30,22 @@ void settings()
 /**
  * @brief Builds the game. Runs once after Start().
  *
- * Shows data/maze.txt in 3D, reloading when the editor saves it, with a
- * procedural creature swaying on the floor cell nearest the middle, all lit by
- * the scene's sun and sky. Closing the window ends the game. The next steps are
+ * Shows data/maze.txt in 3D, reloading when the editor saves it, with the
+ * scene the editor saved in data/scene and a procedural creature swaying on the
+ * floor cell nearest the middle, all lit by the scene's sun and sky. Closing the window ends the game. The next steps are
  * listed in README.md.
  */
 void compose()
 {
     constexpr auto frame = MayaFlux::Vruta::ProcessingToken::FRAME_ACCURATE;
-    const auto path = std::filesystem::path(MayaFlux::Config::project_root()) / "data" / "maze.txt";
+    const auto root = std::filesystem::path(MayaFlux::Config::project_root());
 
-    MayaFlux::schedule_sequence({ { 0.1, [path] {
+    MayaFlux::schedule_sequence({ { 0.1, [root] {
         auto lights = std::make_shared<MayaFlux::Nexus::InfluenceList>();
-        auto* view = game::MazeView::open(path, lights);
+        auto* view = game::MazeView::open(root / "data" / "maze.txt", lights);
         if (view) {
-            game::Scene::open(view->window(), view->view(), lights, MAYAFLUX_PROJECT_SHADER_DIR);
+            auto* scene = game::Scene::open(view->window(), view->view(), lights, MAYAFLUX_PROJECT_SHADER_DIR);
+            scene->load_saved(root / "data" / "scene", root);
             game::Creature::open(view->window(), view->view(), view->floor_near_center(), lights);
             MayaFlux::get_event_manager()->add_event(
                 std::make_shared<MayaFlux::Vruta::Event>(MayaFlux::Kriya::window_closed(view->window(), [] { MayaFlux::Unblock(); })),
