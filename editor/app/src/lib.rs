@@ -4,7 +4,8 @@
 //! - The maze window: click a cell to toggle a wall. Every edit is saved to the game's
 //!   `data/maze.txt` (format in `maze.rs`).
 //! - The assets window (`assets.rs`): the files under the game's `assets/`. Click one to
-//!   load it into the scene drawn in the game view.
+//!   load it into the scene drawn in the game view, and save the scene from its last row.
+//!   In the game view, drag a chosen asset to move it.
 //! - The player window (`player.rs`): the motions of a loaded asset and their transport.
 //!   It shows the asset chosen in the game view: left-click one there, or load one.
 
@@ -91,6 +92,11 @@ fn bind_tools(editor: &'static RefCell<Editor>) {
             assets.surface().on_press(id, MouseButton::Left, move |_, _| load_row(editor, row));
             assets.surface().on_press(id, MouseButton::Right, move |_, _| remove_row(editor, row));
         }
+        assets.surface().on_press(assets.save_id(), MouseButton::Left, move |_, _| {
+            if let Some(assets) = editor.borrow().assets.as_ref() {
+                assets.save();
+            }
+        });
     }
     if let Some(player) = &tools.player {
         let surface = player.surface();

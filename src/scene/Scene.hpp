@@ -13,10 +13,14 @@
 #include "MayaFlux/Nexus/Pheme/InfluenceList.hpp"
 #include "MayaFlux/Nexus/Principals/Emitter.hpp"
 #include "MayaFlux/Nexus/State/Bindings.hpp"
+#include "MayaFlux/Nexus/State/Encoder.hpp"
 #include "MayaFlux/Nexus/State/Orchestrator.hpp"
 #include "MayaFlux/Nexus/Tapestry.hpp"
+#include "MayaFlux/Transitive/IO/JSONSerializer.hpp"
 
+#include "Camera.hpp"
 #include "Player.hpp"
+#include "SceneFile.hpp"
 
 #include <bit>
 #include <cstring>
@@ -33,8 +37,10 @@ namespace game {
  *
  * One Nexus Tapestry holds the entities. A StateOrchestrator turns a model or Alembic file into
  * drawn parts and the entities that follow them (cameras become Loci, lights Emitters), and names
- * what it makes in the Bindings, so a saved state can refer back to the file. Everything is drawn
- * into one window from one viewpoint, and each asset gets a Player for its motions.
+ * what it makes in the Bindings, so a saved state can refer back to the file. save() writes that
+ * state with the game's own list of assets and where they stand, which load_saved() reads back.
+ * Everything is drawn into one window from one viewpoint, and into any other window added with
+ * also_show_in() from that window's own viewpoint. Each asset gets a Player for its motions.
  *
  * Light is one InfluenceList, shared with the maze: the sky as its surroundings, then Nexus
  * Emitters writing into it, the sun first and then any lights a loaded file has. Mesh parts draw
@@ -72,8 +78,6 @@ public:
         size_t asset;
         float distance;
     };
-
-    using View = std::shared_ptr<MayaFlux::Memory::OwnedCell<MayaFlux::Kinesis::Viewpoint>>;
 
     /**
      * @brief A scene drawn into @p window from @p view. Call from a FRAME_ACCURATE task.
@@ -142,11 +146,7 @@ public:
         MF_PRINT("scene: {} shows {} buffers in {} parts", file.filename().string(), shown, realization->parts().size());
         for (const auto& part : realization->parts()) {
             const auto surface = surface_of(*assembly, part);
-            view_from(part.network_buffer, surface.double_sided);
-            view_from(part.instance_buffer, surface.double_sided);
-            for (const auto& buffer : part.spatial_buffers) {
-                view_from(buffer, true);
-            }
+            show_part(part, surface);
             if (part.network_buffer && !lit_shader(part).empty()) {
                 const auto& renderer = part.network_buffer->get_render_processor();
                 const float cutoff = surface.alpha == MayaFlux::Kakshya::MeshAssemblyAlpha::Opaque ? 0.0F : surface.alpha_cutoff;
@@ -236,12 +236,97 @@ public:
     }
 
     /**
-     * @brief Where the view's line of sight meets the floor (y = 0), or a few units ahead
-     *        of the eye, on the floor, when it looks level or up.
+     * @brief Save the scene into @p directory as MayaFlux's state of its Tapestry, with the
+     *        assets as the state's user_state: each one's file, relative to @p root, and where it
+     *        stands, in the order they were loaded.
+     * @return How many assets were saved, or nullopt if the state could not be written.
      */
-    [[nodiscard]] glm::vec3 looked_at() const
+    std::optional<size_t> save(const std::filesystem::path& directory, const std::filesystem::path& root) const
     {
-        const glm::mat4 placement = m_view->read().first;
+        using MayaFlux::Journal::Component;
+        using MayaFlux::Journal::Context;
+
+        SavedScene saved;
+        for (const auto& asset : m_assets) {
+            if (asset && asset->player) {
+                const glm::mat4 placement = asset->player->placement();
+                saved.assets.push_back({
+                    .file = std::filesystem::proximate(asset->file, root).generic_string(),
+                    .placement = { placement[0], placement[1], placement[2], placement[3] },
+                });
+            }
+        }
+
+        MayaFlux::IO::JSONSerializer json;
+        MayaFlux::Nexus::StateEncoder encoder(m_bindings);
+        if (!encoder.encode(*m_tapestry, directory.string(), nlohmann::json::parse(json.encode(saved)))) {
+            MF_ERROR(Component::USER, Context::FileIO, "scene: could not save {}: {}", directory.string(), encoder.last_error());
+            return std::nullopt;
+        }
+        MF_INFO(Component::USER, Context::FileIO, "scene: saved {} assets to {}", saved.assets.size(), directory.string());
+        return saved.assets.size();
+    }
+
+    /**
+     * @brief Load the assets save() wrote into @p directory, each from its file under @p root,
+     *        where it stood. Reads only the game's part of the saved state. Call from a
+     *        FRAME_ACCURATE task.
+     * @return How many assets were loaded, or nullopt if there is no saved scene there.
+     */
+    std::optional<size_t> load_saved(const std::filesystem::path& directory, const std::filesystem::path& root)
+    {
+        using MayaFlux::Journal::Component;
+        using MayaFlux::Journal::Context;
+
+        const auto file = directory / "tapestry.json";
+        if (!std::filesystem::exists(file)) {
+            return std::nullopt;
+        }
+        MayaFlux::IO::JSONSerializer json;
+        const auto saved = json.read<SavedState>(file.string());
+        if (!saved) {
+            MF_WARN(Component::USER, Context::FileIO, "scene: could not read {}: {}", file.string(), json.last_error());
+            return std::nullopt;
+        }
+
+        size_t loaded = 0;
+        for (const auto& entry : saved->user_state.assets) {
+            if (const auto index = load(root / entry.file)) {
+                if (entry.placement.size() == 4) {
+                    const auto& columns = entry.placement;
+                    m_assets[*index]->player->set_placement(glm::mat4(columns[0], columns[1], columns[2], columns[3]));
+                }
+                ++loaded;
+            }
+        }
+        MF_INFO(Component::USER, Context::FileIO, "scene: loaded {} of {} saved assets from {}", loaded, saved->user_state.assets.size(), directory.string());
+        return loaded;
+    }
+
+    /**
+     * @brief Also draw every asset into @p viewer's window, from its view there, and every
+     *        asset loaded from now on. Call from a FRAME_ACCURATE task.
+     */
+    void also_show_in(const Viewer& viewer)
+    {
+        m_viewers.push_back(viewer);
+        for (const auto& asset : m_assets) {
+            if (!asset) {
+                continue;
+            }
+            for (const auto& part : asset->realization->parts()) {
+                show_part(part, surface_of(*asset->assembly, part), viewer);
+            }
+        }
+    }
+
+    /**
+     * @brief Where the line of sight of @p from meets the floor (y = 0), or a few units ahead
+     *        of the eye, on the floor, when it looks level or up. Without one, the scene's own view.
+     */
+    [[nodiscard]] glm::vec3 looked_at(const View& from = nullptr) const
+    {
+        const glm::mat4 placement = (from ? from : m_view)->read().first;
         const glm::vec3 eye(placement[3]);
         const glm::vec3 forward = -glm::normalize(glm::vec3(placement[2]));
         if (forward.y < -0.05F) {
@@ -251,16 +336,10 @@ public:
         return { eye.x + forward.x * ahead, 0.0F, eye.z + forward.z * ahead };
     }
 
-    /** @brief Where the eye is and which way it faces (-Z forward), as a placement. */
-    [[nodiscard]] glm::mat4 eye() const { return m_view->read().first; }
-
     /** @brief The view as the window shows it now. */
     [[nodiscard]] MayaFlux::Kinesis::ViewTransform view_transform() const
     {
-        const auto [placement, frustum] = m_view->read();
-        const auto& state = m_window->get_state();
-        const float aspect = state.current_height > 0 ? static_cast<float>(state.current_width) / static_cast<float>(state.current_height) : 1.0F;
-        return MayaFlux::Kinesis::view_from_frustum(placement, frustum, aspect);
+        return Viewer { .window = m_window, .view = m_view }.transform();
     }
 
     /** @brief The ray from the eye through a point of the window, in NDC with +y up. */
@@ -400,6 +479,7 @@ private:
     std::shared_ptr<MayaFlux::Nexus::Fabric> m_light_fabric;
     std::vector<std::shared_ptr<MayaFlux::Nexus::Emitter>> m_lights;
     std::vector<std::optional<Asset>> m_assets;
+    std::vector<Viewer> m_viewers;
 
     /**
      * @brief The scene shader for a part drawn as a mesh network: scene_lit for one with a
@@ -434,15 +514,45 @@ private:
     }
 
     /**
-     * @brief Draw @p buffer from the scene's view, culling back faces unless its material is
-     *        double-sided: such faces may wind either way.
+     * @brief Draw @p part's buffers from the scene's view and into every other window it is
+     *        shown in, culling back faces unless its material is double-sided: such faces may
+     *        wind either way. Points and curves are never culled.
      */
-    template <typename Buffer>
-    void view_from(const std::shared_ptr<Buffer>& buffer, bool double_sided) const
+    void show_part(const MayaFlux::Kriya::MeshAssemblyRealizedPart& part, const MayaFlux::Kakshya::MeshAssemblySurface& surface) const
     {
-        namespace Graphics = MayaFlux::Portal::Graphics;
+        const auto cull = cull_for(surface.double_sided);
+        view_from(part.network_buffer, cull);
+        view_from(part.instance_buffer, cull);
+        for (const auto& buffer : part.spatial_buffers) {
+            view_from(buffer, cull_for(true));
+        }
+        for (const auto& viewer : m_viewers) {
+            show_part(part, surface, viewer);
+        }
+    }
+
+    /** @brief Draw @p part's buffers into @p viewer's window too. */
+    static void show_part(const MayaFlux::Kriya::MeshAssemblyRealizedPart& part,
+        const MayaFlux::Kakshya::MeshAssemblySurface& surface, const Viewer& viewer)
+    {
+        viewer.show(part.network_buffer, cull_for(surface.double_sided));
+        viewer.show(part.instance_buffer, cull_for(surface.double_sided));
+        for (const auto& buffer : part.spatial_buffers) {
+            viewer.show(buffer, cull_for(true));
+        }
+    }
+
+    static MayaFlux::Portal::Graphics::CullMode cull_for(bool double_sided)
+    {
+        return double_sided ? MayaFlux::Portal::Graphics::CullMode::NONE : MayaFlux::Portal::Graphics::CullMode::BACK;
+    }
+
+    /** @brief Draw @p buffer from the scene's view. */
+    template <typename Buffer>
+    void view_from(const std::shared_ptr<Buffer>& buffer, MayaFlux::Portal::Graphics::CullMode cull) const
+    {
         if (buffer && buffer->get_render_processor()) {
-            buffer->get_render_processor()->set_view_cell(m_view, true, double_sided ? Graphics::CullMode::NONE : Graphics::CullMode::BACK);
+            buffer->get_render_processor()->set_view_cell(m_view, true, cull);
         }
     }
 

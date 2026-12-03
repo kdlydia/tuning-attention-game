@@ -39,13 +39,21 @@ void select(std::int64_t asset)
     }
 }
 
+std::int64_t save_scene()
+{
+    const auto saved = g_scene ? g_scene->save(GAME_SCENE_DIR, GAME_ROOT_DIR) : std::nullopt;
+    return saved ? static_cast<std::int64_t>(*saved) : -1;
+}
+
 std::int32_t load(rust::Str path)
 {
     if (!g_scene) {
         MF_PRINT("scene: no scene is attached");
         return -1;
     }
-    const auto index = g_scene->load(std::filesystem::path(std::string(path)));
+    // Where the view assets are chosen in is looking: the editor view.
+    const auto at = g_scene->looked_at(g_selection ? g_selection->viewer().view : nullptr);
+    const auto index = g_scene->load(std::filesystem::path(std::string(path)), at);
     return index ? static_cast<std::int32_t>(*index) : -1;
 }
 

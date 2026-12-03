@@ -49,6 +49,7 @@ mod ffi {
         fn state(asset: usize) -> PlayerState;
         fn selected() -> i64;
         fn select(asset: i64);
+        fn save_scene() -> i64;
     }
 }
 
@@ -137,4 +138,10 @@ pub fn selected() -> Option<usize> {
 /// Choose `asset` in the game view, which names it there, or nothing.
 pub fn select(asset: Option<usize>) {
     ffi::select(asset.and_then(|a| i64::try_from(a).ok()).unwrap_or(-1));
+}
+
+/// Save the scene into the game's `data/scene`, which the game loads when it starts.
+/// Returns how many assets were saved, or None if the state could not be written.
+pub fn save() -> Option<usize> {
+    usize::try_from(ffi::save_scene()).ok()
 }

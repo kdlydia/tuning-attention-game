@@ -7,6 +7,9 @@ project(TuningAttentionGame LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+# No C++ modules here, as in MayaFlux's own build. GCC's module scanning flags would also
+# stop mayaflux_reflect (a Clang tool) from reading the compile commands.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 # ============================================================================
 # Platform Detection

@@ -3,6 +3,8 @@
 #include "MayaFlux/MayaFlux.hpp"
 
 #include "MayaFlux/API/Stagecraft.hpp"
+#include "MayaFlux/Kinesis/Spatial/HitTest.hpp"
+#include "MayaFlux/Kinesis/Viewport/Frustum.hpp"
 #include "MayaFlux/Nexus/Fabric.hpp"
 #include "MayaFlux/Nexus/Principals/Emitter.hpp"
 #include "MayaFlux/Nexus/Principals/Locus.hpp"
@@ -13,12 +15,64 @@
 
 namespace game {
 
+using View = std::shared_ptr<MayaFlux::Memory::OwnedCell<MayaFlux::Kinesis::Viewpoint>>;
+
+/** @brief A window and the viewpoint it shows the world from. */
+struct Viewer {
+    std::shared_ptr<MayaFlux::Core::Window> window;
+    View view;
+
+    /** @brief The view as the window shows it now, with the window's aspect. */
+    [[nodiscard]] MayaFlux::Kinesis::ViewTransform transform() const
+    {
+        const auto& state = window->get_state();
+        return transform_at({ state.current_width, state.current_height });
+    }
+
+    /** @brief The view as a destination of @p size pixels shows it. */
+    [[nodiscard]] MayaFlux::Kinesis::ViewTransform transform_at(glm::uvec2 size) const
+    {
+        const auto [placement, frustum] = view->read();
+        const float aspect = size.y > 0 ? static_cast<float>(size.x) / static_cast<float>(size.y) : 1.0F;
+        return MayaFlux::Kinesis::view_from_frustum(placement, frustum, aspect);
+    }
+
+    /** @brief Where the eye is and which way it faces (-Z forward), as a placement. */
+    [[nodiscard]] glm::mat4 eye() const { return view->read().first; }
+
+    /** @brief The ray from the eye through a point of the window, in pixels. */
+    [[nodiscard]] MayaFlux::Kinesis::Ray ray_at(double x, double y) const
+    {
+        const auto& state = window->get_state();
+        return MayaFlux::Kinesis::screen_to_ray(x, y, state.current_width, state.current_height, transform());
+    }
+
+    /**
+     * @brief Also draw @p buffer into this window, from this view there. Its other windows keep
+     *        their own views. @p cull is the buffer's, shared by every window it draws into.
+     */
+    template <typename Buffer>
+    void show(const std::shared_ptr<Buffer>& buffer, MayaFlux::Portal::Graphics::CullMode cull) const
+    {
+        const auto& renderer = buffer ? buffer->get_render_processor() : nullptr;
+        if (!renderer) {
+            return;
+        }
+        renderer->add_target_window(window, buffer);
+        renderer->set_destination_view({
+            .window = window,
+            .source = [self = *this](glm::uvec2 size) { return self.transform_at(size); },
+            .cull = cull,
+        });
+    }
+};
+
 /**
- * @brief The game view's eye: a Nexus Locus, moved by keys and the mouse through Fabric wirings.
+ * @brief An eye in a window: a Nexus Locus, moved by keys and the mouse through Fabric wirings.
  *
  * WASD and QE move, right-drag looks, scroll dollies. The eye stays inside a box, and above a
  * floor height in it until B lets it under. B again closes the floor; an eye already under it
- * can then only rise.
+ * can then only rise. The game view has one, and the editor view another.
  */
 class Camera {
 public:
@@ -28,7 +82,8 @@ public:
      */
     Camera(const std::shared_ptr<MayaFlux::Core::Window>& window, const MayaFlux::Kinesis::NavigationConfig& config,
         const MayaFlux::Kinesis::AABB3D& bounds, float floor)
-        : m_tapestry(MayaFlux::create_tapestry())
+        : m_window(window)
+        , m_tapestry(MayaFlux::create_tapestry())
         , m_fabric(m_tapestry->create_fabric("camera"))
         , m_locus(std::make_shared<MayaFlux::Nexus::Locus>(config, 1.0F,
               [](const MayaFlux::Nexus::PerceptionContext&) {}, [](const MayaFlux::Nexus::InfluenceContext&) {}))
@@ -83,10 +138,10 @@ public:
     }
 
     /** @brief The viewpoint the Locus drives. */
-    [[nodiscard]] const std::shared_ptr<MayaFlux::Memory::OwnedCell<MayaFlux::Kinesis::Viewpoint>>& view() const
-    {
-        return m_locus->view();
-    }
+    [[nodiscard]] const View& view() const { return m_locus->view(); }
+
+    /** @brief The camera's window, seen from its eye. */
+    [[nodiscard]] Viewer viewer() const { return { .window = m_window, .view = m_locus->view() }; }
 
     /** @brief Draw @p renderer from the eye. */
     void add_view_target(std::shared_ptr<MayaFlux::Buffers::RenderProcessor> renderer)
@@ -95,6 +150,7 @@ public:
     }
 
 private:
+    std::shared_ptr<MayaFlux::Core::Window> m_window;
     std::shared_ptr<MayaFlux::Nexus::Tapestry> m_tapestry;
     std::shared_ptr<MayaFlux::Nexus::Fabric> m_fabric;
     std::shared_ptr<MayaFlux::Nexus::Locus> m_locus;
