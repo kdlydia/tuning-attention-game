@@ -1,0 +1,42 @@
+TUNING ATTENTION IN THE TUNNELS (v1): HOW IT WORKS
+Two walks through MIT's tunnels, played with a drawing pen. C++ on MayaFlux.
+Rule: nothing plays unless you move. Calm brings colour back; rushing drains it.
+
+EACH FRAME
+1. Read the pen: position, pressure, hover height, tilt, buttons.
+2. Work out speed, acceleration, jerk and curvature from the pen's path.
+3. Motion = speed + changes in pressure, tilt and height (0 to 4).
+4. Both walks move forward by the motion. Still pen = paused picture, silence.
+5. Chimera: 12 copies of the walks (last 6 s of frames), each at its own delay/speed.
+6. Calm = low speed, low acceleration, steady tilt, light pressure. Attention builds
+   over ~25 s of calm; agitation rises fast when you rush and drains it.
+7. GPU, every pixel: pick a copy (the look), fold, tear, then bring colour back.
+8. Sound: 5 tape heads (TapSet) replay the two tunnel recordings at your speed.
+
+YOU DO               PICTURE                                  SOUND
+Move                 walks advance; stop = pause              slow=low, fast=high, stop=silent
+Move calmly          colour returns, more where you rest      -
+Rush/flick/scribble  colour drains to grey + grain; stutter   -
+Press harder         time brush reaches further into past     reversed copy of walk A louder
+Hover                other walk shows as a ghost              -
+Lean                 smear and slit follow the lean           copy faster / slower / backwards
+Curve tightly        kaleidoscope (mirrored wedges)           -
+Button 1             next look: brush, smear, slit, mosaic    -
+Button 2             walks swap                               the other walk becomes louder
+
+SOUND: only the tunnel recordings (footsteps, hum, echoes). Nothing synthesized, no effects.
+
+BARS (bottom left)
+Pressure: how hard you press        Speed: how fast the tip moves
+Hover: how close above the tablet   Curvature: how sharply the line bends
+Tilt x: lean left/right             Motion: all movement together (drives video + sound)
+Tilt y: lean toward/away            Jerk: how sudden (glide = low, snap = high)
+Attention: builds with calm         Agitation: rises when rushing
+
+COMPUTATION: CPU = pen, motion, calm, attention. GPU = every pixel. Audio clock = sound.
+LATER: no buttons; retrace your line to play backwards. FUTURE: retrace loops, voices
+from above, tuning to each person.
+
+
+moments of tuning in --- delays and sound
+expectation of tuning >> meanings
