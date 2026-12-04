@@ -1,0 +1,7 @@
+LatentFT Timescale EQ - 2026-12-04 12:47
+model: mono   seed: 0   27 renders
+clip A: MIT Infinite Corridor Relaxing Walking Tour 4K.mp3  (27.93 s, 30.00 s long)
+
+File names list the bands each render keeps: A1-2-3 = bands 1, 2 and 3 of clip A (1 = slowest, 8 = fastest);
+in Blend, B5-6-7-8 = those bands from clip B. Renders are 22.05-kHz FLAC, as long as the selection.
+https://latentft.csail.mit.edu  (LatentFT: Wang & Huang, ICLR 2026)
