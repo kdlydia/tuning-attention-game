@@ -1,0 +1,8 @@
+LatentFT pen grid - 2026-12-04
+model: stereo (stereo-v1, mid)   seed: 0   steps: 35   44 renders, 30 s, 22.05-kHz FLAC
+clip A: tunnel_audio.m4a from 2:45; clip B: MIT Infinite Corridor Walkthrough.mp3 from 1:00
+
+grid.tsv: bands kept (1-8), how many of them come from the tunnel (0-kept), file.
+Of the kept bands, the slowest come from the tunnel and the rest from the corridor.
+0 = all corridor (corridor/), kept = all tunnel. Made with R261114/latentft/render_pen_grid.py.
+https://latentft.csail.mit.edu  (LatentFT: Wang & Huang, ICLR 2026)

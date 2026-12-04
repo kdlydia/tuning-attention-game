@@ -1,0 +1,5 @@
+{
+  "network": {
+    "udp": { "enabled": true }
+  }
+}
