@@ -12,7 +12,6 @@
 #include "MayaFlux/Kakshya/Source/SoundFileContainer.hpp"
 #include "MayaFlux/Kakshya/Source/TextureCollection.hpp"
 #include "MayaFlux/Kakshya/Source/VideoFileContainer.hpp"
-#include "MayaFlux/Kinesis/Discrete/Resample.hpp"
 #include "MayaFlux/Kinesis/Tendency/TimeMap.hpp"
 #include "MayaFlux/Kriya/Chimera.hpp"
 #include "MayaFlux/Kriya/TapSet.hpp"
@@ -20,15 +19,12 @@
 #include "MayaFlux/Registry/BackendRegistry.hpp"
 #include "MayaFlux/Registry/Service/BufferService.hpp"
 #include "MayaFlux/Vruta/NetworkSource.hpp"
-#include "MayaFlux/Yantra/Analyzers/PitchAnalyzer.hpp"
 
 #include "Pen.hpp"
 #include "Recorder.hpp"
 
 #include <filesystem>
-#include <fstream>
 #include <future>
-#include <sstream>
 #include <random>
 
 void settings()
@@ -154,124 +150,6 @@ inline std::shared_ptr<MayaFlux::Kakshya::DynamicSoundStream> to_stream(
     return stream;
 }
 
-/// One LatentFT Timescale EQ analysis (the web page's Analyze, saved): 27 renders of one clip,
-/// each keeping a set of the rate axis's 8 bands, named after them (eq_A1-2-3 keeps bands 1 to
-/// 3, 1 the slowest). All come from one seed and length, so they line up; they play as one
-/// stream, a tap per render, so every head starts together.
-struct EqSet {
-    MayaFlux::Kriya::TapSet taps;
-    /// Render for each set of bands, bit b - 1 for band b; -1 where the analysis has none.
-    std::array<int, 256> by_bands { [] {
-        std::array<int, 256> none {};
-        none.fill(-1);
-        return none;
-    }() };
-};
-
-/// The pitch network's rate and frame step (SwiftF0: one frame per 256 samples at 16 kHz).
-constexpr uint32_t PITCH_RATE = MayaFlux::Yantra::SwiftF0Model::sample_rate;
-constexpr uint32_t PITCH_HOP = MayaFlux::Yantra::SwiftF0Model::hop;
-
-/// A walk's sound as one channel at the pitch network's rate, with silence added so
-/// every real frame completes, and the level of each frame in dBFS.
-struct HumSignal {
-    std::vector<double> samples;
-    std::vector<float> level_db;
-    size_t frames {};
-};
-
-inline HumSignal hum_signal(const std::shared_ptr<MayaFlux::Kakshya::SoundFileContainer>& sound)
-{
-    using namespace MayaFlux;
-    HumSignal out;
-    if (!sound)
-        return out;
-    const uint32_t channels = std::max(sound->get_num_channels(), 1U);
-    std::vector<double> mono;
-    const auto& data = sound->get_data();
-    if (data.size() == channels && std::ranges::all_of(data, [](const auto& v) { return std::holds_alternative<std::vector<double>>(v); })) {
-        for (const auto& variant : data) {
-            const auto& lane = std::get<std::vector<double>>(variant);
-            mono.resize(std::max(mono.size(), lane.size()), 0.0);
-            for (size_t i = 0; i < lane.size(); ++i)
-                mono[i] += lane[i] / channels;
-        }
-    } else {
-        const auto interleaved = sound->get_data_as_double();
-        mono.assign(interleaved.size() / channels, 0.0);
-        for (size_t i = 0; i < mono.size() * channels; ++i)
-            mono[i / channels] += interleaved[i] / channels;
-    }
-    if (mono.empty())
-        return out;
-
-    out.samples = Kinesis::Discrete::resample(mono, static_cast<uint32_t>(sound->get_sample_rate()), PITCH_RATE);
-    out.frames = out.samples.size() / PITCH_HOP;
-    out.level_db.resize(out.frames);
-    for (size_t f = 0; f < out.frames; ++f) {
-        double sum = 0.0;
-        for (size_t n = 0; n < PITCH_HOP; ++n)
-            sum += out.samples[f * PITCH_HOP + n] * out.samples[f * PITCH_HOP + n];
-        out.level_db[f] = static_cast<float>(10.0 * std::log10(sum / PITCH_HOP + 1e-12));
-    }
-    out.samples.resize(out.samples.size() + Yantra::SwiftF0Model::lookahead_samples + PITCH_HOP, 0.0);
-    return out;
-}
-
-/// Where a walk's recording hums, measured once: the pitch of each 16 ms of it and how
-/// sure the network is that something pitched is sounding there, held back where the
-/// recording is too quiet for the network (below about -35 dBFS).
-struct HumMap {
-    std::vector<float> pitch;
-    std::vector<float> sure;
-    double source_rate { 48000.0 };
-
-    [[nodiscard]] bool ready() const { return !pitch.empty(); }
-
-    /// Pitch and sureness at a frame of the walk's sound stream.
-    [[nodiscard]] std::pair<float, float> at(uint64_t source_frame) const
-    {
-        if (pitch.empty())
-            return { 0.0F, 0.0F };
-        const auto index = static_cast<size_t>(static_cast<double>(source_frame) * PITCH_RATE / source_rate / PITCH_HOP);
-        const size_t i = std::min(index, pitch.size() - 1);
-        return { pitch[i], sure[i] };
-    }
-};
-
-/// The hum of both walks, measured on the frame clock a chunk at a time, and how in
-/// tune the tape heads sound with each other.
-struct Hum {
-    std::unique_ptr<MayaFlux::Yantra::StandardPitchAnalyzer> analyzer;
-    std::array<std::future<HumSignal>, 2> prepared;
-    std::array<HumSignal, 2> signal;
-    std::array<HumMap, 2> maps;
-    size_t walk {};
-    size_t sent {};
-    bool waiting {};
-    int refusals {};
-    double started { -1.0 };
-    size_t chunks {};
-    double chunk_started {};
-    double waited {};
-
-    /// In tune now, smoothed: tape heads sounding unisons, octaves, fifths or fourths
-    /// of the tunnel's hum with each other, weighed by how loud and how pitched they are.
-    float tuned {};
-    /// tuned, less what has become familiar: the same pitch heard in tune again counts
-    /// for less, and recovers over about a minute and a half of not hearing it.
-    float effective {};
-    std::array<float, 12> familiar {};
-    int pitch_class { -1 };
-    /// Hue of the pitch class heard in tune, on the colour circle, 0 to 1.
-    float hue {};
-    /// How much each tape head takes part in what is in tune: A now, rewind, tilt, B now, tilt.
-    std::array<float, 5> lift {};
-    float heard {};
-    float recorded {};
-    float sure {};
-};
-
 /// One video, its own frame cursor, and the ring its frames are recorded into.
 struct Walk {
     std::shared_ptr<MayaFlux::Kakshya::VideoFileContainer> video;
@@ -360,10 +238,6 @@ struct Controls {
     Walk walk_b;
     MayaFlux::Kriya::TapSet taps_a;
     MayaFlux::Kriya::TapSet taps_b;
-    /// LatentFT Timescale EQ sets, one per walk: walk A's goes with the Walkthrough, walk B's with the tour.
-    std::array<EqSet, 2> eq;
-    float lft_kept { 1.0F };
-    float lft_lean {};
 
     std::shared_ptr<std::atomic<double>> now_a { std::make_shared<std::atomic<double>>(NEAR) };
     std::shared_ptr<std::atomic<double>> now_b { std::make_shared<std::atomic<double>>(NEAR) };
@@ -434,107 +308,8 @@ struct Controls {
     std::array<std::atomic<float>, 3> imu_angle {};
     std::atomic<uint64_t> imu_messages {};
 
-    Hum hum;
-
     std::mt19937 rng { 261114 };
 };
-
-/// Load an EQ analysis folder (its renders/ holds eq_A*.flac) into one stream and a tap per render.
-inline bool load_eq_set(EqSet& set, const std::filesystem::path& dir)
-{
-    using namespace MayaFlux;
-    std::vector<std::pair<uint32_t, std::filesystem::path>> files;
-    for (const auto& entry : std::filesystem::directory_iterator(dir / "renders")) {
-        const std::string name = entry.path().stem().string();
-        if (!name.starts_with("eq_A"))
-            continue;
-        uint32_t bands = 0;
-        std::istringstream list(name.substr(4));
-        for (std::string band; std::getline(list, band, '-');)
-            if (band.size() == 1 && band[0] >= '1' && band[0] <= '8')
-                bands |= 1U << (band[0] - '1');
-        if (bands != 0)
-            files.emplace_back(bands, entry.path());
-    }
-    std::ranges::sort(files);
-    std::vector<std::vector<double>> lanes;
-    uint32_t rate = 0;
-    for (const auto& [bands, path] : files) {
-        const auto sound = get_io_manager()->load_audio(path.string());
-        if (!sound) {
-            MF_PRINT("latentft: could not read {}", path.string());
-            return false;
-        }
-        const uint32_t channels = std::max(sound->get_num_channels(), 1U);
-        const auto interleaved = sound->get_data_as_double();
-        std::vector<double> lane(interleaved.size() / channels);
-        for (size_t f = 0; f < lane.size(); ++f)
-            for (uint32_t c = 0; c < channels; ++c)
-                lane[f] += interleaved[f * channels + c] / channels;
-        lanes.push_back(std::move(lane));
-        rate = sound->get_sample_rate();
-        set.by_bands[bands] = static_cast<int>(lanes.size() - 1);
-    }
-    if (lanes.empty())
-        return false;
-    size_t frames = lanes.front().size();
-    for (const auto& lane : lanes)
-        frames = std::min(frames, lane.size());
-    std::vector<std::span<const double>> spans;
-    for (const auto& lane : lanes)
-        spans.emplace_back(lane.data(), frames);
-    auto stream = std::make_shared<Kakshya::DynamicSoundStream>(rate, static_cast<uint32_t>(lanes.size()));
-    stream->write_frames(spans, 0);
-    auto builder = create_tap_set_from_stream(stream);
-    for (uint32_t r = 0; r < lanes.size(); ++r)
-        builder.tap().from_channel(r).on_channels({ 0, 1 }).level(0.0);
-    set.taps = builder.start();
-    return set.taps.tap_count() == lanes.size();
-}
-
-/// An EQ analysis folder: the environment variable, or found by name under latentft/ash (R261114)
-/// or assets/LatentFT (the game repo) above this source file.
-inline std::filesystem::path eq_set_dir(const char* variable, std::string_view folder)
-{
-    if (const char* dir = std::getenv(variable))
-        return dir;
-    for (auto at = std::filesystem::path(__FILE__).parent_path(); at.has_relative_path(); at = at.parent_path())
-        if (std::filesystem::exists(at / "latentft/ash" / folder / "renders"))
-            return at / "latentft/ash" / folder;
-        else if (std::filesystem::exists(at / "assets/LatentFT" / folder / "renders"))
-            return at / "assets/LatentFT" / folder;
-    return {};
-}
-
-/// The renders to sound for kept bands (1 to 8) leaning toward the fast end (0 slow, 1 fast),
-/// with equal-power gains. Between whole counts of bands, the two neighbouring counts crossfade.
-/// With several bands, the slowest ones (low-pass) crossfade with the fastest (high-pass); with
-/// one band, the lean sweeps it across the axis, band by band.
-template <typename Add>
-void eq_mix(float kept, float fast, Add&& add)
-{
-    kept = std::clamp(kept, 1.0F, 8.0F);
-    fast = std::clamp(fast, 0.0F, 1.0F);
-    const int lower = std::min(static_cast<int>(kept), 7);
-    const double across = (kept - static_cast<float>(lower)) * std::numbers::pi / 2.0;
-    for (int i = 0; i < 2; ++i) {
-        const int n = lower + i;
-        const double g = i == 0 ? std::cos(across) : std::sin(across);
-        if (n == 8) {
-            add(0xFFU, g);
-        } else if (n == 1) {
-            const float band = fast * 7.0F;
-            const int b0 = std::min(static_cast<int>(band), 6);
-            const double along = (band - static_cast<float>(b0)) * std::numbers::pi / 2.0;
-            add(1U << b0, g * std::cos(along));
-            add(1U << (b0 + 1), g * std::sin(along));
-        } else {
-            const double side = fast * std::numbers::pi / 2.0;
-            add((1U << n) - 1U, g * std::cos(side));
-            add(0xFFU & ~((1U << (8 - n)) - 1U), g * std::sin(side));
-        }
-    }
-}
 
 /// Combines still running; finish() waits for them before the engine ends.
 inline std::vector<std::future<void>>& combines()
@@ -597,173 +372,6 @@ inline float ramp(float edge0, float edge1, float x)
     return t * t * (3.0F - 2.0F * t);
 }
 
-/// Measure the walks' hum, one chunk of up to 512 pitch frames (8 s of sound) per call,
-/// without waiting: collect what the last chunk gave, then send the next.
-inline void analyse_hum(Hum& h)
-{
-    using namespace MayaFlux;
-    if (!h.analyzer || h.walk >= h.prepared.size())
-        return;
-    auto& signal = h.signal[h.walk];
-    auto& map = h.maps[h.walk];
-
-    if (signal.samples.empty()) {
-        auto& job = h.prepared[h.walk];
-        if (!job.valid()) {
-            ++h.walk;
-            return;
-        }
-        if (job.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
-            return;
-        signal = job.get();
-        if (signal.frames == 0) {
-            ++h.walk;
-            return;
-        }
-        map.pitch.assign(signal.frames, 0.0F);
-        map.sure.assign(signal.frames, 0.0F);
-        h.analyzer->reset();
-        h.sent = 0;
-        if (h.started < 0.0)
-            h.started = now_seconds();
-    }
-
-    if (h.waiting) {
-        if (!h.analyzer->ready())
-            return;
-        h.waiting = false;
-        h.waited += now_seconds() - h.chunk_started;
-        if (const auto got = h.analyzer->collect()) {
-            for (size_t i = 0; i < got->positions.size(); ++i) {
-                const size_t index = got->positions[i] / PITCH_HOP;
-                if (index >= signal.frames)
-                    continue;
-                map.pitch[index] = got->frequencies[i];
-                map.sure[index] = got->confidence[i] * ramp(-50.0F, -35.0F, signal.level_db[index]);
-            }
-        }
-    }
-
-    if (h.sent >= signal.samples.size()) {
-        const auto pitched = std::ranges::count_if(map.sure, [](float v) { return v > 0.5F; });
-        std::vector<float> heard;
-        for (size_t i = 0; i < map.pitch.size(); ++i)
-            if (map.sure[i] > 0.5F)
-                heard.push_back(map.pitch[i]);
-        if (!heard.empty())
-            std::ranges::nth_element(heard, heard.begin() + static_cast<std::ptrdiff_t>(heard.size() / 2));
-        MF_PRINT("hum of walk {}: {} frames, {:.0f}% pitched, middle pitch {:.1f} Hz ({:.1f} s so far, {} chunks, {:.2f} s each on the device)",
-            h.walk == 0 ? 'A' : 'B', map.pitch.size(), 100.0 * static_cast<double>(pitched) / static_cast<double>(map.pitch.size()),
-            heard.empty() ? 0.0F : heard[heard.size() / 2], now_seconds() - h.started, h.chunks,
-            h.chunks > 0 ? h.waited / static_cast<double>(h.chunks) : 0.0);
-        h.chunks = 0;
-        h.waited = 0.0;
-        signal = {};
-        ++h.walk;
-        return;
-    }
-
-    // Each chunk goes with a stream that holds it, which is where the analyzer reads its
-    // structure (one channel at 16 kHz) instead of guessing it from bare samples.
-    constexpr size_t chunk = 512 * PITCH_HOP;
-    const size_t count = std::min(chunk, signal.samples.size() - h.sent);
-    const auto first = signal.samples.begin() + static_cast<std::ptrdiff_t>(h.sent);
-    std::vector<double> part(first, first + static_cast<std::ptrdiff_t>(count));
-    auto stream = std::make_shared<Kakshya::DynamicSoundStream>(PITCH_RATE, 1);
-    stream->write_frames(std::vector<std::span<const double>> { part }, 0);
-    const Yantra::Datum<std::vector<Kakshya::DataVariant>> input { std::vector<Kakshya::DataVariant> { std::move(part) }, stream };
-    if (h.analyzer->submit(input)) {
-        h.sent += count;
-        h.waiting = true;
-        h.refusals = 0;
-        ++h.chunks;
-        h.chunk_started = now_seconds();
-    } else if (++h.refusals > 30) {
-        MF_PRINT("hum: the pitch network refused the walk's sound; going on without it");
-        h.analyzer.reset();
-    }
-}
-
-/// How close two pitches are to sounding in tune: 1 at a unison, octave, fifth or
-/// fourth (in any octave), falling to nothing about 30 cents away.
-inline float consonance(float a, float b)
-{
-    if (!(a > 0.0F) || !(b > 0.0F))
-        return 0.0F;
-    const float cents = std::fmod(std::abs(1200.0F * std::log2(a / b)), 1200.0F);
-    float off = std::min(cents, 1200.0F - cents);
-    off = std::min({ off, std::abs(cents - 702.0F), std::abs(cents - 498.0F) });
-    return std::exp(-(off / 15.0F) * (off / 15.0F));
-}
-
-/// One tape head as heard: the tunnel's hum where it reads, at its speed.
-struct Voice {
-    float hz {};
-    float weight {};
-};
-
-/// How in tune the tape heads sound with each other.
-///
-/// Each head reads the measured hum where it is in its walk and hears it at its own
-/// speed. Every pair of heads that both carry the hum counts by how close they are to
-/// a unison, octave, fifth or fourth, weighed by both heads' level and sureness. Walk
-/// A's head running backwards plays at the forward head's speed, so that pair alone
-/// would always agree and is left out. The result builds over about a second and
-/// fades over three. What is heard in tune grows familiar and counts for less.
-inline void listen_for_tuning(Hum& h, const std::array<Voice, 5>& voices, float dt)
-{
-    float in_tune = 0.0F;
-    float total = 0.0F;
-    std::array<float, 5> part {};
-    std::array<float, 5> part_total {};
-    for (size_t i = 0; i < voices.size(); ++i) {
-        for (size_t j = i + 1; j < voices.size(); ++j) {
-            if (i == 0 && j == 1)
-                continue;
-            const float w = voices[i].weight * voices[j].weight;
-            if (w <= 0.0F)
-                continue;
-            const float c = consonance(voices[i].hz, voices[j].hz);
-            in_tune += w * c;
-            total += w;
-            part[i] += w * c;
-            part[j] += w * c;
-            part_total[i] += w;
-            part_total[j] += w;
-        }
-    }
-    const float now = total > 0.0F ? in_tune / total * ramp(0.002F, 0.015F, total) : 0.0F;
-    const float seconds = now > h.tuned ? 1.0F : 3.0F;
-    h.tuned += (now - h.tuned) * (1.0F - std::exp(-dt / seconds));
-
-    size_t loudest = 0;
-    for (size_t i = 1; i < voices.size(); ++i)
-        if (voices[i].weight > voices[loudest].weight)
-            loudest = i;
-    h.heard = voices[loudest].hz;
-    if (voices[loudest].hz > 0.0F && voices[loudest].weight > 0.0F) {
-        const int pc = static_cast<int>(std::lround(12.0F * std::log2(voices[loudest].hz / 440.0F))) % 12;
-        h.pitch_class = (pc + 12) % 12;
-    }
-
-    for (auto& f : h.familiar)
-        f -= f * dt / 90.0F;
-    if (h.pitch_class >= 0) {
-        auto& f = h.familiar[static_cast<size_t>(h.pitch_class)];
-        f += h.tuned * (1.0F - f) * dt / 25.0F;
-        h.effective = h.tuned * (1.0F - 0.75F * f);
-        if (h.effective > 0.05F)
-            h.hue = static_cast<float>(h.pitch_class) / 12.0F;
-    } else {
-        h.effective = 0.0F;
-    }
-
-    for (size_t i = 0; i < part.size(); ++i) {
-        const float target = part_total[i] > 0.0F ? h.effective * part[i] / part_total[i] : 0.0F;
-        h.lift[i] += (target - h.lift[i]) * (1.0F - std::exp(-dt / 1.5F));
-    }
-}
-
 /// The slow state the colour shader cannot keep itself.
 ///
 /// Calm is slow, steady, light movement, or resting with the pen in range. It
@@ -806,14 +414,7 @@ inline void update_colour(Controls& s, const PenView& v, float dt)
     s.agitation -= s.agitation * dt / 3.0F;
     s.agitation = std::clamp(s.agitation, 0.0F, 1.0F);
 
-    // Tape heads sounding in tune with each other count as a second way of settling,
-    // beside calm movement: they build attention too, and lay down ink and attention
-    // where the pen is.
-    const float tuned = s.hum.effective;
-    const float settle = s.calm + 0.5F * tuned * (1.0F - s.calm);
-
     s.attention += (s.calm * (1.0F - s.attention) / 12.0F
-                       + tuned * (1.0F - s.attention) / 10.0F
                        - s.agitation * s.attention / 2.5F
                        - (1.0F - in_range) * s.attention / 90.0F)
         * dt;
@@ -829,11 +430,6 @@ inline void update_colour(Controls& s, const PenView& v, float dt)
     turn -= std::round(turn);
     float hue = palette[from] + turn * ramp(0.0F, 1.0F, along - float(from));
     hue += 0.12F * std::clamp(glm::length(s.tone) * 1.5F, 0.0F, 1.0F) * std::atan2(s.tone.y, s.tone.x) / 6.2831853F;
-    // Ink laid while the heads sound in tune leans toward the colour of the pitch heard,
-    // its pitch class taken round the colour circle.
-    float toward = s.hum.hue - hue;
-    toward -= std::round(toward);
-    hue += 0.6F * tuned * toward;
     hue -= std::floor(hue);
     const glm::vec3 k = glm::abs(glm::fract(glm::vec3(hue) + glm::vec3(0.0F, 2.0F / 3.0F, 1.0F / 3.0F)) * 6.0F - 3.0F) - 1.0F;
     const glm::vec3 fresh = glm::mix(glm::vec3(1.0F), glm::clamp(k, 0.0F, 1.0F), 0.75F);
@@ -856,14 +452,14 @@ inline void update_colour(Controls& s, const PenView& v, float dt)
             const glm::vec2 d = (glm::vec2(float(x) + 0.5F, float(y) + 0.5F) - at) / 2.0F;
             const float near = in_range * std::exp(-glm::dot(d, d));
             m += (around - m) * 0.08F * dt;
-            m += near * settle * (1.0F - m) * dt / 5.0F;
+            m += near * s.calm * (1.0F - m) * dt / 5.0F;
             m -= near * s.agitation * m * dt / 1.5F;
             m -= m * dt / 120.0F;
             next[static_cast<size_t>(y) * MAP_W + static_cast<size_t>(x)] = std::clamp(m, 0.0F, 1.0F);
 
             glm::vec4 i = ink_at(x, y);
             const glm::vec4 ink_around = 0.25F * (ink_at(x - 1, y) + ink_at(x + 1, y) + ink_at(x, y - 1) + ink_at(x, y + 1));
-            const float laying = near * settle;
+            const float laying = near * s.calm;
             if (i.a < 0.01F && laying > 0.05F)
                 i = glm::vec4(fresh, i.a);
             i = glm::vec4(glm::vec3(i) + (glm::vec3(fresh) - glm::vec3(i)) * std::min(laying * dt / 4.0F, 1.0F), i.a);
@@ -885,18 +481,8 @@ inline void update_colour(Controls& s, const PenView& v, float dt)
         MF_PRINT("direction {:+.2f} retracing {} | back {:.2f} s | path {} points", v.direction, v.retracing, s.back, v.path_points);
         MF_PRINT("tendencies: smear {:.2f} slit {:.2f} mosaic {:.2f} spiral {:.2f} other walk {:.2f} | turn {:+.2f} straight {:.2f} roam {:.0f} curvature {:.1f} hover {:.2f} rotation {:+.2f}",
             s.smear, s.slit, s.mosaic, s.spiral, s.swap, v.turn, v.straight, v.roam, v.curvature, v.hover, v.rotation);
-        MF_PRINT("latentft: {:.1f} bands kept, toward the fast end {:.2f} (lean {:+.2f}), tour {:.2f}", s.lft_kept,
-            0.5F + 0.5F * std::tanh(s.lft_lean / 0.25F), s.lft_lean, s.swap);
         MF_PRINT("imu angle {:+.1f} {:+.1f} {:+.1f} ({} messages)", s.imu_angle[0].load(), s.imu_angle[1].load(),
             s.imu_angle[2].load(), s.imu_messages.load());
-        if (s.hum.analyzer && s.hum.walk < s.hum.signal.size() && !s.hum.signal[s.hum.walk].samples.empty())
-            MF_PRINT("hum: measuring walk {}, {:.0f}%", s.hum.walk == 0 ? 'A' : 'B',
-                100.0 * static_cast<double>(s.hum.sent) / static_cast<double>(s.hum.signal[s.hum.walk].samples.size()));
-        constexpr std::array<const char*, 12> names { "A", "A#", "B", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#" };
-        MF_PRINT("hum: walk A records {:.1f} Hz here (sure {:.2f}), loudest head hears {:.1f} Hz {} | in tune {:.2f} effective {:.2f} familiar {:.2f} | lift {:.2f} {:.2f} {:.2f} {:.2f} {:.2f}",
-            s.hum.recorded, s.hum.sure, s.hum.heard, s.hum.pitch_class >= 0 ? names[static_cast<size_t>(s.hum.pitch_class)] : "-",
-            s.hum.tuned, s.hum.effective, s.hum.pitch_class >= 0 ? s.hum.familiar[static_cast<size_t>(s.hum.pitch_class)] : 0.0F,
-            s.hum.lift[0], s.hum.lift[1], s.hum.lift[2], s.hum.lift[3], s.hum.lift[4]);
     }
 }
 
@@ -1082,84 +668,23 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
         build(s.swap, 0.0F, 6.0F, 6.0F);
 
     // The sound follows the picture: backwards while retracing, quiet where it cannot go further.
-    // Heads that sound in tune with the others come forward a little (lift, from the frame before).
     const double gate = s.pen_time ? std::clamp((std::abs(flow) - 0.02) / 0.3, 0.0, 1.0) : 1.0;
     const double main_a = 0.5 - 0.2 * s.swap;
     const double main_b = 0.3 + 0.2 * s.swap;
-    const std::array<double, 5> speeds { flow, -flow, tilt_speed_a * flow, flow, tilt_speed_b * flow };
-    const std::array<double, 5> levels {
-        main_a * gate, 0.4 * s.pressure * gate, 0.35 * std::abs(v.tilt_play.x) * gate,
-        main_b * gate, 0.3 * std::abs(v.tilt_play.y) * gate,
-    };
-    const double walk_gain = s.eq[0].taps.tap_count() + s.eq[1].taps.tap_count() > 0 ? 0.3 : 1.0;
-    const auto lifted = [&](size_t i) { return walk_gain * levels[i] * (1.0 + 0.3 * s.hum.lift[i]); };
     if (s.taps_a.tap_count() == 3) {
-        s.taps_a.speed(TAP_A_NOW, speeds[0]);
-        s.taps_a.speed(TAP_A_REWIND, speeds[1]);
-        s.taps_a.speed(TAP_A_TILT, speeds[2]);
-        s.taps_a.level(TAP_A_NOW, lifted(0));
-        s.taps_a.level(TAP_A_REWIND, lifted(1));
-        s.taps_a.level(TAP_A_TILT, lifted(2));
+        s.taps_a.speed(TAP_A_NOW, flow);
+        s.taps_a.speed(TAP_A_REWIND, -flow);
+        s.taps_a.speed(TAP_A_TILT, tilt_speed_a * flow);
+        s.taps_a.level(TAP_A_NOW, main_a * gate);
+        s.taps_a.level(TAP_A_REWIND, 0.4 * s.pressure * gate);
+        s.taps_a.level(TAP_A_TILT, 0.35 * std::abs(v.tilt_play.x) * gate);
     }
     if (s.taps_b.tap_count() == 2) {
-        s.taps_b.speed(TAP_B_NOW, speeds[3]);
-        s.taps_b.speed(TAP_B_TILT, speeds[4]);
-        s.taps_b.level(TAP_B_NOW, lifted(3));
-        s.taps_b.level(TAP_B_TILT, lifted(4));
+        s.taps_b.speed(TAP_B_NOW, flow);
+        s.taps_b.speed(TAP_B_TILT, tilt_speed_b * flow);
+        s.taps_b.level(TAP_B_NOW, main_b * gate);
+        s.taps_b.level(TAP_B_TILT, 0.3 * std::abs(v.tilt_play.y) * gate);
     }
-
-    // LatentFT: pressure keeps more of the timescales, from one band to all eight, following in
-    // about a third of a second and settling back in under a second once released. A lean to one
-    // side takes them from the slow end of the axis, the other side from the fast end, following
-    // in about a second; with one band kept the lean sweeps it across the axis. The other
-    // walk's tendency moves between the two recordings with the picture.
-    if (s.eq[0].taps.tap_count() > 0 || s.eq[1].taps.tap_count() > 0) {
-        const float reach = v.proximity ? std::sqrt(std::clamp(v.pressure, 0.0F, 1.0F)) : 0.0F;
-        const float target = 1.0F + 7.0F * reach;
-        s.lft_kept = ease(s.lft_kept, target, target > s.lft_kept ? 3.3F : 1.5F);
-        if (v.proximity)
-            s.lft_lean = ease(s.lft_lean, v.tilt.x, 1.0F);
-        const float fast = 0.5F + 0.5F * std::tanh(s.lft_lean / 0.25F);
-        const bool both = s.eq[0].taps.tap_count() > 0 && s.eq[1].taps.tap_count() > 0;
-        const double toward_b = both ? std::clamp(static_cast<double>(s.swap), 0.0, 1.0) * std::numbers::pi / 2.0 : 0.0;
-        for (size_t w = 0; w < 2; ++w) {
-            EqSet& set = s.eq[w];
-            if (set.taps.tap_count() == 0)
-                continue;
-            const double share = !both ? 1.0 : (w == 0 ? std::cos(toward_b) : std::sin(toward_b));
-            std::vector<double> gains(set.taps.tap_count(), 0.0);
-            eq_mix(s.lft_kept, fast, [&](uint32_t bands, double gain) {
-                if (const int r = set.by_bands[bands]; r >= 0)
-                    gains[static_cast<size_t>(r)] += gain;
-            });
-            for (size_t r = 0; r < gains.size(); ++r)
-                set.taps.level(r, 0.9 * share * gains[r]);
-        }
-    }
-
-    // What each head hears of the tunnel's hum: the measured pitch where it reads, at its speed.
-    analyse_hum(s.hum);
-    std::array<Voice, 5> voices {};
-    const auto hear = [&](size_t i, const MayaFlux::Kriya::TapSet& taps, size_t tap, const HumMap& map) {
-        if (!map.ready() || tap >= taps.tap_count())
-            return;
-        const auto position = taps.position(tap);
-        if (!position)
-            return;
-        const auto [pitch, sure] = map.at(*position);
-        voices[i] = { .hz = pitch * static_cast<float>(std::abs(speeds[i])), .weight = static_cast<float>(levels[i]) * sure };
-    };
-    hear(0, s.taps_a, TAP_A_NOW, s.hum.maps[0]);
-    hear(1, s.taps_a, TAP_A_REWIND, s.hum.maps[0]);
-    hear(2, s.taps_a, TAP_A_TILT, s.hum.maps[0]);
-    hear(3, s.taps_b, TAP_B_NOW, s.hum.maps[1]);
-    hear(4, s.taps_b, TAP_B_TILT, s.hum.maps[1]);
-    if (s.hum.maps[0].ready()) {
-        if (const auto position = s.taps_a.tap_count() > 0 ? s.taps_a.position(TAP_A_NOW) : std::nullopt) {
-            std::tie(s.hum.recorded, s.hum.sure) = s.hum.maps[0].at(*position);
-        }
-    }
-    listen_for_tuning(s.hum, voices, static_cast<float>(dt));
 
     if (!s.trail)
         s.trail = make_storage(TRAIL * sizeof(glm::vec4));
@@ -1272,26 +797,17 @@ void compose()
         .target_height = HEIGHT,
     };
     const auto io = get_io_manager();
-    // In the game repo the walks sit in assets/video above this folder; elsewhere a dialog asks.
-    const auto found_walk = [](std::string_view name) -> std::string {
-        for (auto at = std::filesystem::path(__FILE__).parent_path(); at.has_relative_path(); at = at.parent_path())
-            if (std::filesystem::exists(at / "assets/video" / name))
-                return (at / "assets/video" / name).string();
-        return {};
-    };
-    const auto pick = [&](const char* variable, std::string_view walk) {
+    const auto pick = [&](const char* variable) {
         if (const char* path = std::getenv(variable))
-            return io->load_video(path, load);
-        if (const auto path = found_walk(walk); !path.empty())
             return io->load_video(path, load);
         return choose_video(load);
     };
-    auto [video_a, sound_a] = pick("TUNNEL_WALK_A", "tunnel trip 2.1.mp4");
+    auto [video_a, sound_a] = pick("TUNNEL_WALK_A");
     if (!video_a) {
         MF_PRINT("No video chosen.");
         return;
     }
-    auto [video_b, sound_b] = pick("TUNNEL_WALK_B", "tunnel trip 2.2.mp4");
+    auto [video_b, sound_b] = pick("TUNNEL_WALK_B");
 
     state->walk_a = make_walk(video_a);
     state->walk_b = make_walk(video_b);
@@ -1348,43 +864,6 @@ void compose()
                             .start();
     }
     MF_PRINT("sound: walk A {} taps, walk B {} taps", state->taps_a.tap_count(), state->taps_b.tap_count());
-    const std::array<std::pair<const char*, const char*>, 2> eq_sets { {
-        { "TUNNEL_LATENTFT_A", "latentft_eq_mono_MIT_Infinite_Corridor_Walkthrough_s0" },
-        { "TUNNEL_LATENTFT_B", "latentft_eq_mono_MIT_Infinite_Corridor_Relaxing_Walking_Tour_4K_s0" },
-    } };
-    for (size_t w = 0; w < eq_sets.size(); ++w) {
-        const auto dir = eq_set_dir(eq_sets[w].first, eq_sets[w].second);
-        if (!dir.empty() && load_eq_set(state->eq[w], dir))
-            MF_PRINT("latentft: walk {} plays {} renders from {}", w == 0 ? 'A' : 'B', state->eq[w].taps.tap_count(), dir.filename().string());
-        else
-            MF_PRINT("latentft: no EQ set for walk {} (set {})", w == 0 ? 'A' : 'B', eq_sets[w].first);
-    }
-
-    // The walks' hum, measured once with the SwiftF0 pitch network (Weave fetches it into
-    // data/tensors). The sound is mixed down and resampled on worker threads, then the
-    // network takes it a chunk per frame while the piece already plays.
-    // Refinement against the audio is left off: the network alone is within a few cents,
-    // well inside the 15 cents that "in tune" allows, and refining every frame of a
-    // walk would hold up the frame clock each time a chunk is collected.
-    try {
-        const auto path = (std::filesystem::path(Config::project_root()) / "data/tensors/swiftf0/weights.pt").string();
-        const auto weights = io->load_tensors(path);
-        if (!weights)
-            throw std::runtime_error("no weights at " + path + "; fetch them with Weave");
-        Yantra::PitchAnalyzerConfig pitch;
-        pitch.refine = false;
-        state->hum.analyzer = std::make_unique<Yantra::StandardPitchAnalyzer>(*weights, pitch);
-        const std::array sounds { sound_a, sound_b };
-        for (size_t w = 0; w < sounds.size(); ++w) {
-            if (!sounds[w])
-                continue;
-            state->hum.maps[w].source_rate = static_cast<double>(sounds[w]->get_sample_rate());
-            state->hum.prepared[w] = std::async(std::launch::async, [sound = sounds[w]] { return hum_signal(sound); });
-        }
-    } catch (const std::exception& e) {
-        MF_PRINT("hum: no pitch network ({}); the tunnels' hum is not measured", e.what());
-        state->hum.analyzer.reset();
-    }
 
     on_key_pressed(window, IO::Keys::Space, [] { state->toggle_time.store(true); }, "tunnel_time");
     on_key_pressed(window, IO::Keys::O, [] { state->toggle_overlay.store(true); }, "tunnel_overlay");
