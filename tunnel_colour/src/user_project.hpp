@@ -154,20 +154,6 @@ inline std::shared_ptr<MayaFlux::Kakshya::DynamicSoundStream> to_stream(
     return stream;
 }
 
-/// One LatentFT Timescale EQ analysis (the web page's Analyze, saved): 27 renders of one clip,
-/// each keeping a set of the rate axis's 8 bands, named after them (eq_A1-2-3 keeps bands 1 to
-/// 3, 1 the slowest). All come from one seed and length, so they line up; they play as one
-/// stream, a tap per render, so every head starts together.
-struct EqSet {
-    MayaFlux::Kriya::TapSet taps;
-    /// Render for each set of bands, bit b - 1 for band b; -1 where the analysis has none.
-    std::array<int, 256> by_bands { [] {
-        std::array<int, 256> none {};
-        none.fill(-1);
-        return none;
-    }() };
-};
-
 /// The pitch network's rate and frame step (SwiftF0: one frame per 256 samples at 16 kHz).
 constexpr uint32_t PITCH_RATE = MayaFlux::Yantra::SwiftF0Model::sample_rate;
 constexpr uint32_t PITCH_HOP = MayaFlux::Yantra::SwiftF0Model::hop;
@@ -360,8 +346,15 @@ struct Controls {
     Walk walk_b;
     MayaFlux::Kriya::TapSet taps_a;
     MayaFlux::Kriya::TapSet taps_b;
-    /// LatentFT Timescale EQ sets, one per walk: walk A's goes with the Walkthrough, walk B's with the tour.
-    std::array<EqSet, 2> eq;
+    /// LatentFT renders of the tunnel and the corridor: a left and a right tap for each, all in sync.
+    MayaFlux::Kriya::TapSet taps_lft;
+    /// The render for (bands kept, 1 to 8; of them from the tunnel, 0 to kept), -1 where there is none.
+    std::array<std::array<int, 9>, 9> lft_index { [] {
+        std::array<std::array<int, 9>, 9> none {};
+        for (auto& row : none)
+            row.fill(-1);
+        return none;
+    }() };
     float lft_kept { 1.0F };
     float lft_lean {};
 
@@ -439,41 +432,42 @@ struct Controls {
     std::mt19937 rng { 261114 };
 };
 
-/// Load an EQ analysis folder (its renders/ holds eq_A*.flac) into one stream and a tap per render.
-inline bool load_eq_set(EqSet& set, const std::filesystem::path& dir)
+/// LatentFT's pen grid, from latentft/render_pen_grid.py: renders of the tunnel and the
+/// Infinite Corridor that keep 1 to 8 of the rate axis's bands, the slowest of them from the
+/// tunnel and the rest from the corridor. grid.tsv lists them; all share one seed and length,
+/// so they line up sample for sample. They become one stream with a left and a right channel
+/// per render, read by one tap each, so every head starts together and stays aligned.
+inline bool load_latentft(Controls& s, const std::filesystem::path& dir)
 {
     using namespace MayaFlux;
-    std::vector<std::pair<uint32_t, std::filesystem::path>> files;
-    for (const auto& entry : std::filesystem::directory_iterator(dir / "renders")) {
-        const std::string name = entry.path().stem().string();
-        if (!name.starts_with("eq_A"))
-            continue;
-        uint32_t bands = 0;
-        std::istringstream list(name.substr(4));
-        for (std::string band; std::getline(list, band, '-');)
-            if (band.size() == 1 && band[0] >= '1' && band[0] <= '8')
-                bands |= 1U << (band[0] - '1');
-        if (bands != 0)
-            files.emplace_back(bands, entry.path());
-    }
-    std::ranges::sort(files);
+    std::ifstream index(dir / "grid.tsv");
+    if (!index)
+        return false;
     std::vector<std::vector<double>> lanes;
     uint32_t rate = 0;
-    for (const auto& [bands, path] : files) {
-        const auto sound = get_io_manager()->load_audio(path.string());
+    for (std::string line; std::getline(index, line);) {
+        std::istringstream fields(line);
+        int kept = 0;
+        int tunnel = 0;
+        std::string file;
+        if (!(fields >> kept >> tunnel) || !std::getline(fields >> std::ws, file) || kept < 1 || kept > 8 || tunnel < 0 || tunnel > kept)
+            continue;
+        const auto sound = get_io_manager()->load_audio((dir / file).string());
         if (!sound) {
-            MF_PRINT("latentft: could not read {}", path.string());
+            MF_PRINT("latentft: could not read {}", (dir / file).string());
             return false;
         }
         const uint32_t channels = std::max(sound->get_num_channels(), 1U);
         const auto interleaved = sound->get_data_as_double();
-        std::vector<double> lane(interleaved.size() / channels);
-        for (size_t f = 0; f < lane.size(); ++f)
-            for (uint32_t c = 0; c < channels; ++c)
-                lane[f] += interleaved[f * channels + c] / channels;
-        lanes.push_back(std::move(lane));
+        const size_t frames = interleaved.size() / channels;
+        for (uint32_t c = 0; c < 2; ++c) {
+            std::vector<double> lane(frames);
+            for (size_t f = 0; f < frames; ++f)
+                lane[f] = interleaved[f * channels + std::min(c, channels - 1)];
+            lanes.push_back(std::move(lane));
+        }
         rate = sound->get_sample_rate();
-        set.by_bands[bands] = static_cast<int>(lanes.size() - 1);
+        s.lft_index[kept][tunnel] = static_cast<int>(lanes.size() / 2 - 1);
     }
     if (lanes.empty())
         return false;
@@ -486,54 +480,23 @@ inline bool load_eq_set(EqSet& set, const std::filesystem::path& dir)
     auto stream = std::make_shared<Kakshya::DynamicSoundStream>(rate, static_cast<uint32_t>(lanes.size()));
     stream->write_frames(spans, 0);
     auto builder = create_tap_set_from_stream(stream);
-    for (uint32_t r = 0; r < lanes.size(); ++r)
-        builder.tap().from_channel(r).on_channels({ 0, 1 }).level(0.0);
-    set.taps = builder.start();
-    return set.taps.tap_count() == lanes.size();
+    for (uint32_t c = 0; c < lanes.size(); ++c)
+        builder.tap().from_channel(c).on_channels({ c % 2 }).level(0.0);
+    s.taps_lft = builder.start();
+    return s.taps_lft.tap_count() == lanes.size();
 }
 
-/// An EQ analysis folder: the environment variable, or found by name under latentft/ash (R261114)
-/// or assets/LatentFT (the game repo) above this source file.
-inline std::filesystem::path eq_set_dir(const char* variable, std::string_view folder)
+/// Where latentft/renders/grid is: TUNNEL_LATENTFT, or found above this source file.
+inline std::filesystem::path latentft_grid()
 {
-    if (const char* dir = std::getenv(variable))
+    if (const char* dir = std::getenv("TUNNEL_LATENTFT"))
         return dir;
     for (auto at = std::filesystem::path(__FILE__).parent_path(); at.has_relative_path(); at = at.parent_path())
-        if (std::filesystem::exists(at / "latentft/ash" / folder / "renders"))
-            return at / "latentft/ash" / folder;
-        else if (std::filesystem::exists(at / "assets/LatentFT" / folder / "renders"))
-            return at / "assets/LatentFT" / folder;
+        if (std::filesystem::exists(at / "latentft/renders/grid/grid.tsv"))
+            return at / "latentft/renders/grid";
+        else if (std::filesystem::exists(at / "assets/LatentFT/tunnel_corridor_grid/grid.tsv"))
+            return at / "assets/LatentFT/tunnel_corridor_grid";
     return {};
-}
-
-/// The renders to sound for kept bands (1 to 8) leaning toward the fast end (0 slow, 1 fast),
-/// with equal-power gains. Between whole counts of bands, the two neighbouring counts crossfade.
-/// With several bands, the slowest ones (low-pass) crossfade with the fastest (high-pass); with
-/// one band, the lean sweeps it across the axis, band by band.
-template <typename Add>
-void eq_mix(float kept, float fast, Add&& add)
-{
-    kept = std::clamp(kept, 1.0F, 8.0F);
-    fast = std::clamp(fast, 0.0F, 1.0F);
-    const int lower = std::min(static_cast<int>(kept), 7);
-    const double across = (kept - static_cast<float>(lower)) * std::numbers::pi / 2.0;
-    for (int i = 0; i < 2; ++i) {
-        const int n = lower + i;
-        const double g = i == 0 ? std::cos(across) : std::sin(across);
-        if (n == 8) {
-            add(0xFFU, g);
-        } else if (n == 1) {
-            const float band = fast * 7.0F;
-            const int b0 = std::min(static_cast<int>(band), 6);
-            const double along = (band - static_cast<float>(b0)) * std::numbers::pi / 2.0;
-            add(1U << b0, g * std::cos(along));
-            add(1U << (b0 + 1), g * std::sin(along));
-        } else {
-            const double side = fast * std::numbers::pi / 2.0;
-            add((1U << n) - 1U, g * std::cos(side));
-            add(0xFFU & ~((1U << (8 - n)) - 1U), g * std::sin(side));
-        }
-    }
 }
 
 /// Combines still running; finish() waits for them before the engine ends.
@@ -885,8 +848,8 @@ inline void update_colour(Controls& s, const PenView& v, float dt)
         MF_PRINT("direction {:+.2f} retracing {} | back {:.2f} s | path {} points", v.direction, v.retracing, s.back, v.path_points);
         MF_PRINT("tendencies: smear {:.2f} slit {:.2f} mosaic {:.2f} spiral {:.2f} other walk {:.2f} | turn {:+.2f} straight {:.2f} roam {:.0f} curvature {:.1f} hover {:.2f} rotation {:+.2f}",
             s.smear, s.slit, s.mosaic, s.spiral, s.swap, v.turn, v.straight, v.roam, v.curvature, v.hover, v.rotation);
-        MF_PRINT("latentft: {:.1f} bands kept, toward the fast end {:.2f} (lean {:+.2f}), tour {:.2f}", s.lft_kept,
-            0.5F + 0.5F * std::tanh(s.lft_lean / 0.25F), s.lft_lean, s.swap);
+        MF_PRINT("latentft: {:.1f} bands kept, {:.2f} of them from the tunnel (lean {:+.2f})", s.lft_kept,
+            0.5F + 0.5F * std::tanh(s.lft_lean / 0.25F), s.lft_lean);
         MF_PRINT("imu angle {:+.1f} {:+.1f} {:+.1f} ({} messages)", s.imu_angle[0].load(), s.imu_angle[1].load(),
             s.imu_angle[2].load(), s.imu_messages.load());
         if (s.hum.analyzer && s.hum.walk < s.hum.signal.size() && !s.hum.signal[s.hum.walk].samples.empty())
@@ -1091,7 +1054,7 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
         main_a * gate, 0.4 * s.pressure * gate, 0.35 * std::abs(v.tilt_play.x) * gate,
         main_b * gate, 0.3 * std::abs(v.tilt_play.y) * gate,
     };
-    const double walk_gain = s.eq[0].taps.tap_count() + s.eq[1].taps.tap_count() > 0 ? 0.3 : 1.0;
+    const double walk_gain = s.taps_lft.tap_count() > 0 ? 0.3 : 1.0;
     const auto lifted = [&](size_t i) { return walk_gain * levels[i] * (1.0 + 0.3 * s.hum.lift[i]); };
     if (s.taps_a.tap_count() == 3) {
         s.taps_a.speed(TAP_A_NOW, speeds[0]);
@@ -1108,32 +1071,38 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
         s.taps_b.level(TAP_B_TILT, lifted(4));
     }
 
-    // LatentFT: pressure keeps more of the timescales, from one band to all eight, following in
-    // about a third of a second and settling back in under a second once released. A lean to one
-    // side takes them from the slow end of the axis, the other side from the fast end, following
-    // in about a second; with one band kept the lean sweeps it across the axis. The other
-    // walk's tendency moves between the two recordings with the picture.
-    if (s.eq[0].taps.tap_count() > 0 || s.eq[1].taps.tap_count() > 0) {
+    // LatentFT: pressure held keeps more of the timescales, from the slowest band alone to all
+    // eight, and builds over about a second, settling back over about five once released. A lean
+    // held to one side takes the kept timescales from the tunnel, the other side from the corridor,
+    // following over about three seconds. The four renders nearest that point sound, crossfaded
+    // at equal power along both.
+    if (s.taps_lft.tap_count() > 0) {
         const float reach = v.proximity ? std::sqrt(std::clamp(v.pressure, 0.0F, 1.0F)) : 0.0F;
         const float target = 1.0F + 7.0F * reach;
-        s.lft_kept = ease(s.lft_kept, target, target > s.lft_kept ? 3.3F : 1.5F);
+        s.lft_kept = ease(s.lft_kept, target, target > s.lft_kept ? 1.0F : 0.2F);
         if (v.proximity)
-            s.lft_lean = ease(s.lft_lean, v.tilt.x, 1.0F);
-        const float fast = 0.5F + 0.5F * std::tanh(s.lft_lean / 0.25F);
-        const bool both = s.eq[0].taps.tap_count() > 0 && s.eq[1].taps.tap_count() > 0;
-        const double toward_b = both ? std::clamp(static_cast<double>(s.swap), 0.0, 1.0) * std::numbers::pi / 2.0 : 0.0;
-        for (size_t w = 0; w < 2; ++w) {
-            EqSet& set = s.eq[w];
-            if (set.taps.tap_count() == 0)
-                continue;
-            const double share = !both ? 1.0 : (w == 0 ? std::cos(toward_b) : std::sin(toward_b));
-            std::vector<double> gains(set.taps.tap_count(), 0.0);
-            eq_mix(s.lft_kept, fast, [&](uint32_t bands, double gain) {
-                if (const int r = set.by_bands[bands]; r >= 0)
-                    gains[static_cast<size_t>(r)] += gain;
-            });
-            for (size_t r = 0; r < gains.size(); ++r)
-                set.taps.level(r, 0.9 * share * gains[r]);
+            s.lft_lean = ease(s.lft_lean, v.tilt.x, 0.35F);
+        const float from_tunnel = 0.5F + 0.5F * std::tanh(s.lft_lean / 0.25F);
+        std::vector<double> gains(s.taps_lft.tap_count() / 2, 0.0);
+        const auto add = [&](int kept, int tunnel, double gain) {
+            if (const int r = s.lft_index[kept][tunnel]; r >= 0)
+                gains[static_cast<size_t>(r)] += gain;
+        };
+        const float kept = std::clamp(s.lft_kept, 1.0F, 8.0F);
+        const int lower = std::min(static_cast<int>(kept), 7);
+        const double across = (kept - static_cast<float>(lower)) * std::numbers::pi / 2.0;
+        for (int i = 0; i < 2; ++i) {
+            const int bands = lower + i;
+            const double g = i == 0 ? std::cos(across) : std::sin(across);
+            const float k = from_tunnel * static_cast<float>(bands);
+            const int k0 = std::min(static_cast<int>(k), bands - 1);
+            const double along = (k - static_cast<float>(k0)) * std::numbers::pi / 2.0;
+            add(bands, k0, g * std::cos(along));
+            add(bands, k0 + 1, g * std::sin(along));
+        }
+        for (size_t r = 0; r < gains.size(); ++r) {
+            s.taps_lft.level(2 * r, 0.9 * gains[r]);
+            s.taps_lft.level(2 * r + 1, 0.9 * gains[r]);
         }
     }
 
@@ -1348,17 +1317,10 @@ void compose()
                             .start();
     }
     MF_PRINT("sound: walk A {} taps, walk B {} taps", state->taps_a.tap_count(), state->taps_b.tap_count());
-    const std::array<std::pair<const char*, const char*>, 2> eq_sets { {
-        { "TUNNEL_LATENTFT_A", "latentft_eq_mono_MIT_Infinite_Corridor_Walkthrough_s0" },
-        { "TUNNEL_LATENTFT_B", "latentft_eq_mono_MIT_Infinite_Corridor_Relaxing_Walking_Tour_4K_s0" },
-    } };
-    for (size_t w = 0; w < eq_sets.size(); ++w) {
-        const auto dir = eq_set_dir(eq_sets[w].first, eq_sets[w].second);
-        if (!dir.empty() && load_eq_set(state->eq[w], dir))
-            MF_PRINT("latentft: walk {} plays {} renders from {}", w == 0 ? 'A' : 'B', state->eq[w].taps.tap_count(), dir.filename().string());
-        else
-            MF_PRINT("latentft: no EQ set for walk {} (set {})", w == 0 ? 'A' : 'B', eq_sets[w].first);
-    }
+    if (const auto grid = latentft_grid(); !grid.empty() && load_latentft(*state, grid))
+        MF_PRINT("latentft: {} renders from {}", state->taps_lft.tap_count() / 2, grid.string());
+    else
+        MF_PRINT("latentft: no grid found (set TUNNEL_LATENTFT to latentft/renders/grid); playing the walks only");
 
     // The walks' hum, measured once with the SwiftF0 pitch network (Weave fetches it into
     // data/tensors). The sound is mixed down and resampled on worker threads, then the
