@@ -1,6 +1,48 @@
 // NOLINTBEGIN
 #pragma once
 
+// Tunnel Colour: how it is worked out
+//
+// 60 times a second the pen's latest state comes in from Pen.hpp, and frame() below turns it
+// into where each walk is in time, what the picture looks like, and how loud each voice is.
+//
+// Motion (Pen.hpp). Speed counts against the pen's own noise, the speed it reads while nearly
+// still (0.005 to 0.05 tablet widths a second):
+//   sensed = log(1 + speed / noise / 2) / log 26
+// so a movement just above the noise already counts and doubling it only adds a step. Wobbly
+// movement is divided down, steadiness = 1 / (1 + erratic^2). Tilt and pressure count as changes
+// from how they have been held over the last 4 to 5 s.
+//   motion = 2.2 * steady speed + 0.8 * tilt change + 0.5 * pressure change + 0.4 per cell crossed, at most 3
+//
+// Pace (frame). The walk never runs faster than it was walked, and rushing holds it back:
+//   pace = tanh(motion) * (1 - 0.8 * agitation)
+// direction is -1 while the pen goes back along its own path (within 3% of the screen), else +1.
+// Going back replays the frames the rings recorded, up to about 4.4 s; going forwards again
+// replays that stretch before the video moves on.
+//
+// Calm, attention, colour (update_colour).
+//   calm = slow * smooth * still lean * light touch * not scribbling
+//   agitation rises by (1 - calm) * 1.5 a second and falls over 3 s
+//   attention += (calm * (1 - attention) / 12 - agitation * attention / 2.5) * dt
+// A 16 x 9 map keeps where attention rested, and ink is laid where the pen rests calmly, from a
+// palette that moves one step per 40 s of calm. The shader brings colour back pixel by pixel
+// from these, midtones and edges first.
+//
+// Looks (frame). Each builds while its movement keeps on and fades after; they can mix.
+//   tilt smear     playing with the lean           up 3 s, down 10 s
+//   slit           long straight strokes           up 3 s, down 10 s
+//   mosaic         roaming over 4 to 8 of 12 cells up 4 s, down 12 s
+//   kaleidoscope   steady circling one way         up 2.5 s, down 8 s
+//   other walk     a lean held calmly to one side  over 6 s
+//
+// Sound. Each walk's recording is levelled once at load (level_out, near -17 LUFS). Five voices
+// play it at pace * direction, all scaled by
+//   level = volume * min(1, (|pace| - 0.02) / 0.3)        quiet when the pen stops
+//   walk A now 0.5, walk B now 0.3 (0.2 moves between them with the other walk)
+//   walk A backwards 0.4 * sqrt(pressure)
+//   walk A and B tilted 0.35 and 0.3 * lean change, at (1 + 2 * lean change) * pace
+// volume is 1.5, or TUNNEL_VOLUME.
+
 #include "MayaFlux/MayaFlux.hpp"
 
 #include "MayaFlux/Buffers/Container/VideoContainerBuffer.hpp"
@@ -114,12 +156,10 @@ inline std::shared_ptr<MayaFlux::Buffers::VKBuffer> make_storage(size_t bytes)
     return buffer;
 }
 
-/// Bring a walk's sound up to a steady level. The walks were recorded about 20 dB
-/// below normal listening level (-35 LUFS), with doors and steps peaking near -4 dBFS,
-/// so plain gain would clip. A follower of the level (rising in about 20 ms, falling
-/// over about a second) sets the gain toward TARGET, by at most MOST times, and a soft
-/// clip rounds off whatever rises faster than the follower. Both walks come out near
-/// -17 LUFS.
+/// Even out a walk's sound and bring it up. The walks were recorded near -35 LUFS, 20 dB
+/// under normal level, with doors peaking near -4 dBFS, so plain gain would clip. A level
+/// follower (up in 20 ms, down over 1 s) sets the gain toward 0.35 RMS, at most 24 times,
+/// and tanh rounds off what is faster. Both walks end near -17 LUFS.
 inline void level_out(std::vector<std::vector<double>>& lanes, double rate)
 {
     constexpr double TARGET = 0.35;
@@ -571,10 +611,8 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
         s.back = 0.0;
     const double step_dt = std::max(dt, 1e-4);
     const Walk& walk_b = s.walk_b.ring ? s.walk_b : s.walk_a;
-    // Tuning attention, not travel: the walk never runs faster than it was walked
-    // (motion eases toward 1 instead of reaching 3), and rushing holds it back. The
-    // agitation that rushing builds (over about a second, fading over three) slows
-    // time to a fifth, so a hurried hand gets nowhere until it settles.
+    // Never faster than the walk was walked (tanh eases motion toward 1, not 3), and
+    // rushing slows it to a fifth: agitation builds in about a second, fades over three.
     const double pace = std::tanh(static_cast<double>(s.motion)) * (1.0 - 0.8 * static_cast<double>(s.agitation));
     const double wanted = s.pen_time ? pace * v.direction : 1.0;
     const double reach = std::min(s.walk_a.video_back(RING_SECONDS - 1.6), walk_b.video_back(RING_SECONDS - 1.6));
@@ -603,8 +641,8 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
     const double head_b = static_cast<double>(walk_b.appended - before_b) / walk_b.fps / step_dt;
     const auto within = [](double lag) { return std::min(lag, RING_SECONDS - 0.2); };
 
-    // Pressure as felt: its square root, so a light touch already shows in the picture
-    // and brings in the backwards voice. (Calm still reads the pressure itself.)
+    // sqrt(pressure), so a light touch counts in the picture and the backwards voice.
+    // Calm still reads the raw pressure.
     const float touch = std::sqrt(s.pressure);
     const float depth = std::clamp(0.55F * touch + (v.contact ? 0.45F * (0.5F + 0.5F * v.press_play) : 0.0F), 0.0F, 1.0F);
     s.now_a->store(NEAR + lag_a);
@@ -900,9 +938,8 @@ void compose()
                             .tap().on_channels({ 0, 1 }).level(0.0)
                             .start();
     }
-    // Both walks add to each speaker channel. MayaFlux averages a channel's sources by
-    // default, which halves each walk; sum them instead. The output's soft limit still
-    // holds the peaks.
+    // MayaFlux averages each output channel over its sources, which halves both walks.
+    // Sum them instead; the output's soft limit still catches peaks.
     for (const uint32_t channel : { 0U, 1U })
         get_root_audio_buffer(channel).set_mix_normalization(false);
     if (const char* volume = std::getenv("TUNNEL_VOLUME"))
