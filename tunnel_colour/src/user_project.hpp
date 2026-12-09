@@ -35,12 +35,17 @@
 //   kaleidoscope   steady circling one way         up 2.5 s, down 8 s
 //   other walk     a lean held calmly to one side  over 6 s
 //
+// Rushing also blurs the picture outward from the pen (the shader), from agitation 0.15 to 0.85.
+//
 // Sound. Each walk's recording is levelled once at load (level_out, near -17 LUFS). Five voices
-// play it at pace * direction, all scaled by
+// play it at pace * direction, gliding over 0.2 s, all scaled by
 //   level = volume * min(1, (|pace| - 0.02) / 0.3)        quiet when the pen stops
 //   walk A now 0.5, walk B now 0.3 (0.2 moves between them with the other walk)
 //   walk A backwards 0.4 * sqrt(pressure)
 //   walk A and B tilted 0.35 and 0.3 * lean change, at (1 + 2 * lean change) * pace
+// Five rush voices play at fixed speeds that clash (walk A 1.06, -0.94, 1.41; walk B 1.89,
+// 0.84), each volume * 0.3 as agitation goes from 0.15 to 0.85. Rushing slows the walk and
+// quietens it while they rise, so fast movement turns into noise and calm brings the walk back.
 // volume is 1.5, or TUNNEL_VOLUME.
 
 #include "MayaFlux/MayaFlux.hpp"
@@ -102,8 +107,18 @@ enum Layer : uint32_t {
 };
 
 /// Taps of walk A's sound, then walk B's.
-enum TapA : size_t { TAP_A_NOW, TAP_A_REWIND, TAP_A_TILT };
-enum TapB : size_t { TAP_B_NOW, TAP_B_TILT };
+enum TapA : size_t { TAP_A_NOW, TAP_A_REWIND, TAP_A_TILT, TAP_A_RUSH };
+enum TapB : size_t { TAP_B_NOW, TAP_B_TILT, TAP_B_RUSH };
+
+/// Rush voices, after the others: the walks at speeds that clash with the walk and each
+/// other (a semitone up, a semitone down backwards, a tritone; a major seventh, a minor
+/// third down), each on one side or both.
+struct RushVoice {
+    double speed;
+    std::vector<uint32_t> channels;
+};
+inline const std::array<RushVoice, 3> RUSH_A { { { 1.06, { 0 } }, { -0.94, { 1 } }, { 1.41, { 0, 1 } } } };
+inline const std::array<RushVoice, 2> RUSH_B { { { 1.89, { 1 } }, { 0.84, { 0 } } } };
 
 /// Push block of tunnel_colour.frag. mode bit 8 says the weights address is valid,
 /// bit 9 the trail address, bit 10 draws the pen, bit 11 the attention map address.
@@ -307,6 +322,9 @@ struct Controls {
     MayaFlux::Kriya::TapSet taps_b;
     /// Gain on every tap; TUNNEL_VOLUME sets it for the room.
     double volume { 1.5 };
+    /// Pace and loudness as the voices hear them, gliding over 0.2 s.
+    double heard_flow {};
+    double heard_gate {};
 
     std::shared_ptr<std::atomic<double>> now_a { std::make_shared<std::atomic<double>>(NEAR) };
     std::shared_ptr<std::atomic<double>> now_b { std::make_shared<std::atomic<double>>(NEAR) };
@@ -743,22 +761,33 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
         build(s.swap, 0.0F, 6.0F, 6.0F);
 
     // The sound follows the picture: backwards while retracing, quiet where it cannot go further.
-    const double gate = s.volume * (s.pen_time ? std::clamp((std::abs(flow) - 0.02) / 0.3, 0.0, 1.0) : 1.0);
+    // Speeds and levels glide over 0.2 s; set straight from each frame's pace they jumped.
+    const double glide = 1.0 - std::exp(-dt / 0.2);
+    s.heard_flow += (flow - s.heard_flow) * glide;
+    s.heard_gate += ((s.pen_time ? std::clamp((std::abs(flow) - 0.02) / 0.3, 0.0, 1.0) : 1.0) - s.heard_gate) * glide;
+    const double heard = s.heard_flow;
+    const double gate = s.volume * s.heard_gate;
     const double main_a = 0.5 - 0.2 * s.swap;
     const double main_b = 0.3 + 0.2 * s.swap;
-    if (s.taps_a.tap_count() == 3) {
-        s.taps_a.speed(TAP_A_NOW, flow);
-        s.taps_a.speed(TAP_A_REWIND, -flow);
-        s.taps_a.speed(TAP_A_TILT, tilt_speed_a * flow);
+    // Rushing brings in the rush voices; they fade with agitation once the hand settles.
+    const double rush = s.volume * 0.3 * ramp(0.15F, 0.85F, s.agitation);
+    if (s.taps_a.tap_count() == TAP_A_RUSH + RUSH_A.size()) {
+        s.taps_a.speed(TAP_A_NOW, heard);
+        s.taps_a.speed(TAP_A_REWIND, -heard);
+        s.taps_a.speed(TAP_A_TILT, tilt_speed_a * heard);
         s.taps_a.level(TAP_A_NOW, main_a * gate);
         s.taps_a.level(TAP_A_REWIND, 0.4 * touch * gate);
         s.taps_a.level(TAP_A_TILT, 0.35 * std::abs(v.tilt_play.x) * gate);
+        for (size_t i = 0; i < RUSH_A.size(); ++i)
+            s.taps_a.level(TAP_A_RUSH + i, rush);
     }
-    if (s.taps_b.tap_count() == 2) {
-        s.taps_b.speed(TAP_B_NOW, flow);
-        s.taps_b.speed(TAP_B_TILT, tilt_speed_b * flow);
+    if (s.taps_b.tap_count() == TAP_B_RUSH + RUSH_B.size()) {
+        s.taps_b.speed(TAP_B_NOW, heard);
+        s.taps_b.speed(TAP_B_TILT, tilt_speed_b * heard);
         s.taps_b.level(TAP_B_NOW, main_b * gate);
         s.taps_b.level(TAP_B_TILT, 0.3 * std::abs(v.tilt_play.y) * gate);
+        for (size_t i = 0; i < RUSH_B.size(); ++i)
+            s.taps_b.level(TAP_B_RUSH + i, rush);
     }
 
     if (!s.trail)
@@ -926,17 +955,21 @@ void compose()
     }
 
     if (auto stream = to_stream(sound_a)) {
-        state->taps_a = create_tap_set_from_stream(stream)
-                            .tap().on_channels({ 0, 1 }).level(0.0)
-                            .tap().on_channels({ 0, 1 }).speed(-1.0).level(0.0)
-                            .tap().on_channels({ 0, 1 }).level(0.0)
-                            .start();
+        auto taps = create_tap_set_from_stream(stream);
+        taps.tap().on_channels({ 0, 1 }).level(0.0)
+            .tap().on_channels({ 0, 1 }).speed(-1.0).level(0.0)
+            .tap().on_channels({ 0, 1 }).level(0.0);
+        for (const auto& voice : RUSH_A)
+            taps.tap().on_channels(voice.channels).speed(voice.speed).level(0.0);
+        state->taps_a = taps.start();
     }
     if (auto stream = to_stream(sound_b)) {
-        state->taps_b = create_tap_set_from_stream(stream)
-                            .tap().on_channels({ 0, 1 }).level(0.0)
-                            .tap().on_channels({ 0, 1 }).level(0.0)
-                            .start();
+        auto taps = create_tap_set_from_stream(stream);
+        taps.tap().on_channels({ 0, 1 }).level(0.0)
+            .tap().on_channels({ 0, 1 }).level(0.0);
+        for (const auto& voice : RUSH_B)
+            taps.tap().on_channels(voice.channels).speed(voice.speed).level(0.0);
+        state->taps_b = taps.start();
     }
     // MayaFlux averages each output channel over its sources, which halves both walks.
     // Sum them instead; the output's soft limit still catches peaks.

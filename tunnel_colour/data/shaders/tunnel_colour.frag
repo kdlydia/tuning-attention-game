@@ -526,6 +526,18 @@ void main()
         colour.b = mix(colour.b, tap(B_STUTTER, uv - off).b, tearing);
     }
 
+    // Rushing blurs the walk outward from the pen, and calm clears it (agitation 0.15 to 0.85).
+    float rush = smoothstep(0.15, 0.85, pc.colour.w);
+    if (rush > 0.01) {
+        float swap = clamp(pc.twist.w, 0.0, 1.0);
+        vec4 sum = vec4(0.0);
+        for (int i = 0; i < 9; ++i) {
+            vec2 q = uv + (uv - pc.pen.xy) * (0.18 * rush * float(i) / 8.0);
+            sum += mix(tap(A_NOW, q), tap(B_NOW, q), swap);
+        }
+        colour = mix(colour, sum / 9.0, 0.75 * rush);
+    }
+
     colour.rgb = colourise(clamp(colour.rgb, 0.0, 1.0), uv, fragTexCoord);
 
     vec2 c = fragTexCoord - 0.5;

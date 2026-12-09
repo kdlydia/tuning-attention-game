@@ -124,7 +124,7 @@ In the game repo (`tuning-attention-game/tunnel_colour`), v6 and v7 find the wal
 
 The main folder went back to v5-tendencies, and v8 builds on it. LatentFT can't run live, and the pre-rendered layer added little that the pen could feel while it cost frames and memory (about 27 fps and 4.5 GB on the new laptop). v6 and v7 stay in `versions/`.
 
-## v8-audible (8 Dec 2026)
+## v8-louder (8 Dec 2026)
 
 Same as v5, made audible for the final demo. The class said the sound was too quiet even at full volume, and pressure barely showed.
 - **Why it was quiet.** The walks were recorded at about -35 LUFS, 20 dB below normal listening level. The main taps play them at 0.5 and 0.3, and MayaFlux averages each speaker channel over its sources, which halved both walks again. The old mix came out near -44 LUFS.
@@ -134,9 +134,17 @@ Same as v5, made audible for the final demo. The class said the sound was too qu
 - **Pressure as felt.** The picture and the backwards voice take the square root of pressure, so a light touch already widens the brush, deepens the time near the pen and brings in walk A played backwards. Calm still reads the pressure itself.
 - The sound is still the tape heads: slow pen movement plays it slower and lower, and the tunnels' hum (most of their energy is below 150 Hz) then drops under what laptop speakers can play. A speaker with some bass helps.
 
-## v9-unhurried (8 Dec 2026)
+## v9-slower (8 Dec 2026)
 
 Same as v8, and moving fast no longer moves you fast through the tunnels. The piece is about tuning attention, not travel.
 - **No faster than walked.** Pen time eases toward the walk's own pace (the tanh of motion) instead of reaching 3×. Small, steady movement keeps about the pace it had.
 - **Rushing holds it back.** The agitation that rushing builds (speed past a slow pace, jerks, quick tilts, heavy pressure, scribbling, flicks, taps; up in about a second, fading over three) slows pen time to a fifth. Picture and sound slow together, the sound quietens as it slows, and the colour drains as before. Moving on needs a settled hand.
 - The walks also last longer: walk A's 4:40 can't run out in a couple of minutes of fast drawing.
+
+## v10-rush (8 Dec 2026)
+
+Same as v9, and rushing now turns into noise and blur instead of only slowing down. If it's too much, v9 is the fallback.
+- **Rush voices.** Five more taps of the two walks at fixed speeds that clash with the walk and with each other: walk A at 1.06, -0.94 and 1.41, walk B at 1.89 and 0.84, on the left, the right or both. Each comes in up to 0.3 × volume as agitation goes from 0.15 to 0.85, and fades as agitation falls, over about 3 s once the hand settles. Rushing also slows and quietens the walk itself, so fast movement sounds discordant and calm brings the walk back.
+- **Rush blur.** Over the same range of agitation the picture smears outward from the pen: nine samples of the current frames along the line from the pen, mixed in up to 75%.
+- **Smoother sound.** Voice speeds and levels glide toward the pen's pace over 0.2 s. Before, they were set straight from each frame's pace, which spikes with tilt changes and cell crossings, so the sound jumped.
+- Not yet tried with the tablet.

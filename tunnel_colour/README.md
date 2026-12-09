@@ -1,6 +1,6 @@
 # Tunnel Colour
 
-A drawing-tablet piece on the two tunnel walks. The pen moves time in the videos, colour comes back with calm attention, and the sound is the walks' own recordings. This branch has v9 in this folder: v5 (from before LatentFT) with the sound made loud enough to hear, and fast movement no longer taking you fast through the tunnels. Main has v7. Earlier versions are in `versions/`, and `VERSIONS.md` says what each one changed.
+A drawing-tablet piece on the two tunnel walks. The pen moves time in the videos, colour comes back with calm attention, and the sound is the walks' own recordings. This branch has v10 in this folder: v9 (louder, and fast movement doesn't take you fast through the tunnels) plus noise and blur when you rush. If that's too much, the `tunnel-v9` branch is the same without them. Main has v7. Earlier versions are in `versions/`, and `VERSIONS.md` says what each one changed.
 
 ## Run it
 
@@ -23,12 +23,14 @@ Dialogs ask for the two walks: pick `../assets/video/tunnel trip 2.1.mp4`, then 
 
 ## What changed
 
-- The walks were recorded very quietly. They're now brought up to a normal level when they load, so you should hear them clearly, even on laptop speakers.
+- The walks are brought up to a normal level when they load, so you hear them even on laptop speakers.
 - Pressing harder brings in walk A played backwards, and a light touch already counts.
-- Time never runs faster than the walk was walked. Rushing slows it down, and the sound fades with it. Slow, steady movement keeps going.
+- Time never runs faster than the walk was walked. Rushing slows it down and the walk's sound fades with it.
+- New in v10: rushing also brings in clashing copies of the walks and blurs the picture outward from the pen. Both clear over a few seconds once you calm down.
+- New in v10: the sound glides with the pen instead of jumping.
 
 ## What to tell us
 
-- Is the sound loud enough now, and clean, with no clicks, crackle or dropouts?
-- Does rushing feel held back? Does slow, steady movement still feel like it moves?
+- Does rushing sound discordant enough, or too much? Does the blur help or get in the way?
+- Does the sound still jump anywhere, or click?
 - Does the picture keep up? With `TUNNEL_DEBUG=1`, "Frame lag detected ... Measured FPS" lines mean it doesn't.
