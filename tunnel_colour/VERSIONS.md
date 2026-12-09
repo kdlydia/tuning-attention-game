@@ -119,3 +119,24 @@ Same as v6, with Ash's LatentFT Timescale EQ analyses in place of the tunnel and
 - Set `TUNNEL_LATENTFT_A` and `TUNNEL_LATENTFT_B` to other EQ folders to swap them.
 
 In the game repo (`tuning-attention-game/tunnel_colour`), v6 and v7 find the walks in `assets/video` and the LatentFT renders in `assets/LatentFT` without any variables; the grid v6 plays is there as `tunnel_corridor_grid`, in FLAC.
+
+## Back to v5 (7 Dec 2026)
+
+The main folder went back to v5-tendencies, and v8 builds on it. LatentFT can't run live, and the pre-rendered layer added little that the pen could feel while it cost frames and memory (about 27 fps and 4.5 GB on the new laptop). v6 and v7 stay in `versions/`.
+
+## v8-audible (8 Dec 2026)
+
+Same as v5, made audible for the final demo. The class said the sound was too quiet even at full volume, and pressure barely showed.
+- **Why it was quiet.** The walks were recorded at about -35 LUFS, 20 dB below normal listening level. The main taps play them at 0.5 and 0.3, and MayaFlux averages each speaker channel over its sources, which halved both walks again. The old mix came out near -44 LUFS.
+- **Levelled at load.** Each walk's sound goes through a level follower (up in about 20 ms, down over about a second, at most 24 dB of gain) and a soft clip, so both come out near -17 LUFS. Doors and steps no longer clip.
+- **Summed, not averaged.** The two speaker channels sum the walks at their own levels. MayaFlux's output soft limit still holds the peaks.
+- **Volume.** Every tap is scaled by 1.5. Set `TUNNEL_VOLUME` to change it for the room. In free time the piece now plays at -17.4 LUFS, peaks -3.1 dBFS (measured).
+- **Pressure as felt.** The picture and the backwards voice take the square root of pressure, so a light touch already widens the brush, deepens the time near the pen and brings in walk A played backwards. Calm still reads the pressure itself.
+- The sound is still the tape heads: slow pen movement plays it slower and lower, and the tunnels' hum (most of their energy is below 150 Hz) then drops under what laptop speakers can play. A speaker with some bass helps.
+
+## v9-unhurried (8 Dec 2026)
+
+Same as v8, and moving fast no longer moves you fast through the tunnels. The piece is about tuning attention, not travel.
+- **No faster than walked.** Pen time eases toward the walk's own pace (the tanh of motion) instead of reaching 3×. Small, steady movement keeps about the pace it had.
+- **Rushing holds it back.** The agitation that rushing builds (speed past a slow pace, jerks, quick tilts, heavy pressure, scribbling, flicks, taps; up in about a second, fading over three) slows pen time to a fifth. Picture and sound slow together, the sound quietens as it slows, and the colour drains as before. Moving on needs a settled hand.
+- The walks also last longer: walk A's 4:40 can't run out in a couple of minutes of fast drawing.
