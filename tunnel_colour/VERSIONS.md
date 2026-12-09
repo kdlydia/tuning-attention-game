@@ -148,3 +148,12 @@ Same as v9, and rushing now turns into noise and blur instead of only slowing do
 - **Rush blur.** Over the same range of agitation the picture smears outward from the pen: nine samples of the current frames along the line from the pen, mixed in up to 75%.
 - **Smoother sound.** Voice speeds and levels glide toward the pen's pace over 0.2 s. Before, they were set straight from each frame's pace, which spikes with tilt changes and cell crossings, so the sound jumped.
 - Not yet tried with the tablet.
+
+## v11-habits (9 Dec 2026)
+
+Same as v10, and the piece now notices habits and wears them out, as Awareness Through Movement asks you to notice yours.
+- **Habits.** Four kinds of pen state are remembered: where on the tablet (8 × 5 cells), which way the pen moves or whether it rests (8 headings and still), how hard it presses (hover and 5 steps), and how it leans (5 × 5). Whatever you keep doing grows familiar over about a minute, up to 0.8, and is forgotten over about four. novelty is 1 minus how familiar the present state is, smoothed over 1.5 s.
+- **What a worn habit does.** Calm in it builds attention and lays ink at 0.3 of the rate, the looks build to 0.4, and the walk voices play at 0.45 (about 7 dB down). Something new answers fully again. Rushing is not softened.
+- **Carried over.** The memory lasts for as long as the program runs, so the next player finds the last one's habits already worn.
+- **Meters hidden.** They only show with `TUNNEL_DEBUG=1`, which also prints novelty and familiarity. O still shows or hides the pen marker.
+- Not yet tried with the tablet.

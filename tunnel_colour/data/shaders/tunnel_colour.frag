@@ -35,7 +35,7 @@ layout(buffer_reference, std430) readonly buffer Trail {
 /// blend:  weights of the picture modes, each grown from a tendency: time brush, tilt smear, slit, mosaic
 /// twist:  spiral presence (0 to 1), spiral spin (radians), bend (-1 to 1, the way the pen circles),
 ///         how far the other walk has come forward (0 to 1)
-/// mode:   bit 8 weights valid, bit 9 trail valid, bit 10 draw the pen, bit 11 map valid
+/// mode:   bit 8 weights valid, bit 9 trail valid, bit 10 draw the pen, bit 11 map valid, bit 12 draw the meters
 layout(push_constant) uniform PC {
     LayerWeights weights;
     Trail trail;
@@ -546,7 +546,8 @@ void main()
     vec3 shown = clamp(colour.rgb, 0.0, 1.0);
     if ((pc.mode & 0x400u) != 0u) {
         shown = pen_overlay(shown, fragTexCoord);
-        shown = meters(shown, fragTexCoord);
+        if ((pc.mode & 0x1000u) != 0u)
+            shown = meters(shown, fragTexCoord);
     }
     if (pc.extra.w >= 0.0 && fragTexCoord.y < 0.006 && fragTexCoord.x < pc.extra.w)
         shown = vec3(0.9, 0.1, 0.1);

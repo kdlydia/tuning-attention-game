@@ -37,6 +37,13 @@
 //
 // Rushing also blurs the picture outward from the pen (the shader), from agitation 0.15 to 0.85.
 //
+// Habits (update_habits). Where you draw, which way you move or whether you rest, how hard you
+// press and how you lean each grow familiar over about a minute and are forgotten over four.
+//   novelty = 1 - familiarity of what you are doing now (0 once it is all worn in)
+// A worn habit builds attention, ink and looks more slowly and plays the walk voices softer:
+//   attention and ink * (0.3 + 0.7 * novelty),  looks * (0.4 + 0.6 * novelty),
+//   walk voices * (0.45 + 0.55 * novelty). Rushing is not softened.
+//
 // Sound. Each walk's recording is levelled once at load (level_out, near -17 LUFS). Five voices
 // play it at pace * direction, gliding over 0.2 s, all scaled by
 //   level = volume * min(1, (|pace| - 0.02) / 0.3)        quiet when the pen stops
@@ -88,6 +95,8 @@ constexpr double RING_SECONDS = 6.0;
 constexpr double NEAR = 0.1;
 constexpr uint32_t MAP_W = 16;
 constexpr uint32_t MAP_H = 9;
+constexpr int HABIT_W = 8;
+constexpr int HABIT_H = 5;
 
 /// Layer order. The shader uses the same numbers.
 enum Layer : uint32_t {
@@ -121,7 +130,8 @@ inline const std::array<RushVoice, 3> RUSH_A { { { 1.06, { 0 } }, { -0.94, { 1 }
 inline const std::array<RushVoice, 2> RUSH_B { { { 1.89, { 1 } }, { 0.84, { 0 } } } };
 
 /// Push block of tunnel_colour.frag. mode bit 8 says the weights address is valid,
-/// bit 9 the trail address, bit 10 draws the pen, bit 11 the attention map address.
+/// bit 9 the trail address, bit 10 draws the pen, bit 11 the attention map address,
+/// bit 12 draws the meters.
 /// blend weighs the four picture modes (time brush, tilt smear, slit, mosaic); twist
 /// is the spiral (presence, spin, bend) and how far the other walk has come forward.
 struct Push {
@@ -338,6 +348,8 @@ struct Controls {
     std::atomic<bool> toggle_record { false };
     std::shared_ptr<MayaFlux::Core::Window> window;
     bool overlay { true };
+    /// The meters only show with TUNNEL_DEBUG.
+    bool meters {};
     bool quitting {};
     uint32_t video_capture {};
     uint32_t audio_capture {};
@@ -394,6 +406,15 @@ struct Controls {
     std::shared_ptr<MayaFlux::Buffers::VKBuffer> map_buffer;
     std::array<std::atomic<float>, 3> imu_angle {};
     std::atomic<uint64_t> imu_messages {};
+
+    /// Habits: how familiar each kind of pen state has grown (see update_habits).
+    std::array<float, HABIT_W * HABIT_H> habit_where {};
+    std::array<float, 9> habit_heading {};
+    std::array<float, 6> habit_press {};
+    std::array<float, 25> habit_lean {};
+    float familiar {};
+    /// 1 for something new, 0 for a worn habit.
+    float novelty { 1.0F };
 
     std::mt19937 rng { 261114 };
 };
@@ -459,6 +480,44 @@ inline float ramp(float edge0, float edge1, float x)
     return t * t * (3.0F - 2.0F * t);
 }
 
+/// Habits. Each kind of state the pen is in grows familiar while it lasts (over about a
+/// minute, up to 0.8) and is forgotten over about four: where on the tablet (8 x 5 cells),
+/// which way it moves or whether it rests (8 headings and still), how hard it presses (hover
+/// and 5 steps) and how it leans (5 x 5). novelty is 1 minus how familiar the present state
+/// is (smoothed over 1.5 s, 0 once all four are worn). It is never reset, so the next player
+/// finds the last one's habits already worn.
+inline void update_habits(Controls& s, const PenView& v, float dt)
+{
+    const auto learn = [dt](auto& bins, int now) {
+        for (size_t i = 0; i < bins.size(); ++i) {
+            bins[i] -= bins[i] * dt / 240.0F;
+            if (static_cast<int>(i) == now)
+                bins[i] += (1.0F - bins[i]) * dt / 60.0F;
+        }
+    };
+    const auto at = [](const auto& bins, int i) { return i >= 0 ? bins[static_cast<size_t>(i)] : 0.0F; };
+    const auto lean_bin = [](float t) { return t < -0.45F ? 0 : t < -0.15F ? 1 : t <= 0.15F ? 2 : t <= 0.45F ? 3 : 4; };
+
+    int where = -1, heading = -1, press = -1, lean = -1;
+    if (v.proximity) {
+        where = std::clamp(static_cast<int>(v.pos.y * HABIT_H), 0, HABIT_H - 1) * HABIT_W
+            + std::clamp(static_cast<int>(v.pos.x * HABIT_W), 0, HABIT_W - 1);
+        const float turn = std::atan2(v.velocity.y, v.velocity.x) / 6.2831853F + 0.5F;
+        heading = glm::length(v.velocity) > 0.02F ? static_cast<int>(std::floor(turn * 8.0F + 0.5F)) % 8 : 8;
+        press = v.contact ? 1 + std::clamp(static_cast<int>(std::sqrt(v.pressure) * 5.0F), 0, 4) : 0;
+        lean = lean_bin(v.tilt.y) * 5 + lean_bin(v.tilt.x);
+    }
+    learn(s.habit_where, where);
+    learn(s.habit_heading, heading);
+    learn(s.habit_press, press);
+    learn(s.habit_lean, lean);
+
+    const float now = 0.35F * at(s.habit_where, where) + 0.25F * at(s.habit_heading, heading)
+        + 0.2F * at(s.habit_press, press) + 0.2F * at(s.habit_lean, lean);
+    s.familiar += (now - s.familiar) * (1.0F - std::exp(-dt / 1.5F));
+    s.novelty = std::clamp(1.0F - s.familiar / 0.8F, 0.0F, 1.0F);
+}
+
 /// The slow state the colour shader cannot keep itself.
 ///
 /// Calm is slow, steady, light movement, or resting with the pen in range. It
@@ -501,7 +560,9 @@ inline void update_colour(Controls& s, const PenView& v, float dt)
     s.agitation -= s.agitation * dt / 3.0F;
     s.agitation = std::clamp(s.agitation, 0.0F, 1.0F);
 
-    s.attention += (s.calm * (1.0F - s.attention) / 12.0F
+    // Calm in a worn habit builds attention and lays ink at under a third of the rate.
+    const float unworn = 0.3F + 0.7F * s.novelty;
+    s.attention += (unworn * s.calm * (1.0F - s.attention) / 12.0F
                        - s.agitation * s.attention / 2.5F
                        - (1.0F - in_range) * s.attention / 90.0F)
         * dt;
@@ -539,14 +600,14 @@ inline void update_colour(Controls& s, const PenView& v, float dt)
             const glm::vec2 d = (glm::vec2(float(x) + 0.5F, float(y) + 0.5F) - at) / 2.0F;
             const float near = in_range * std::exp(-glm::dot(d, d));
             m += (around - m) * 0.08F * dt;
-            m += near * s.calm * (1.0F - m) * dt / 5.0F;
+            m += near * unworn * s.calm * (1.0F - m) * dt / 5.0F;
             m -= near * s.agitation * m * dt / 1.5F;
             m -= m * dt / 120.0F;
             next[static_cast<size_t>(y) * MAP_W + static_cast<size_t>(x)] = std::clamp(m, 0.0F, 1.0F);
 
             glm::vec4 i = ink_at(x, y);
             const glm::vec4 ink_around = 0.25F * (ink_at(x - 1, y) + ink_at(x + 1, y) + ink_at(x, y - 1) + ink_at(x, y + 1));
-            const float laying = near * s.calm;
+            const float laying = near * unworn * s.calm;
             if (i.a < 0.01F && laying > 0.05F)
                 i = glm::vec4(fresh, i.a);
             i = glm::vec4(glm::vec3(i) + (glm::vec3(fresh) - glm::vec3(i)) * std::min(laying * dt / 4.0F, 1.0F), i.a);
@@ -568,6 +629,7 @@ inline void update_colour(Controls& s, const PenView& v, float dt)
         MF_PRINT("direction {:+.2f} retracing {} | back {:.2f} s | path {} points", v.direction, v.retracing, s.back, v.path_points);
         MF_PRINT("tendencies: smear {:.2f} slit {:.2f} mosaic {:.2f} spiral {:.2f} other walk {:.2f} | turn {:+.2f} straight {:.2f} roam {:.0f} curvature {:.1f} hover {:.2f} rotation {:+.2f}",
             s.smear, s.slit, s.mosaic, s.spiral, s.swap, v.turn, v.straight, v.roam, v.curvature, v.hover, v.rotation);
+        MF_PRINT("habits: novelty {:.2f} familiar {:.2f}", s.novelty, s.familiar);
         MF_PRINT("imu angle {:+.1f} {:+.1f} {:+.1f} ({} messages)", s.imu_angle[0].load(), s.imu_angle[1].load(),
             s.imu_angle[2].load(), s.imu_messages.load());
     }
@@ -731,6 +793,7 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
     // The barrel buttons are left unmapped on purpose: a button invites working out
     // its rule instead of exploring.
 
+    update_habits(s, v, static_cast<float>(dt));
     update_colour(s, v, static_cast<float>(dt));
 
     // What the buttons did in v1 (cycle the picture modes, swap the walks) now comes
@@ -750,10 +813,12 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
     };
     const float in_range = v.proximity ? 1.0F : 0.0F;
     const float moving = in_range * ramp(0.05F, 0.25F, s.motion);
-    build(s.smear, in_range * ramp(0.15F, 0.6F, glm::length(v.tilt_play)), 3.0F, 10.0F);
-    build(s.slit, moving * ramp(0.85F, 0.97F, v.straight), 3.0F, 10.0F);
-    build(s.mosaic, moving * ramp(4.0F, 8.0F, v.roam), 4.0F, 12.0F);
-    build(s.spiral, in_range * ramp(0.8F, 3.0F, std::abs(v.turn)), 2.5F, 8.0F);
+    // A worn habit builds them to under half.
+    const float looks = 0.4F + 0.6F * s.novelty;
+    build(s.smear, looks * in_range * ramp(0.15F, 0.6F, glm::length(v.tilt_play)), 3.0F, 10.0F);
+    build(s.slit, looks * moving * ramp(0.85F, 0.97F, v.straight), 3.0F, 10.0F);
+    build(s.mosaic, looks * moving * ramp(4.0F, 8.0F, v.roam), 4.0F, 12.0F);
+    build(s.spiral, looks * in_range * ramp(0.8F, 3.0F, std::abs(v.turn)), 2.5F, 8.0F);
     s.spin += v.turn * 0.3F * s.spiral * static_cast<float>(dt);
     if (s.tone.x < -0.12F)
         build(s.swap, 1.0F, 6.0F, 6.0F);
@@ -766,7 +831,8 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
     s.heard_flow += (flow - s.heard_flow) * glide;
     s.heard_gate += ((s.pen_time ? std::clamp((std::abs(flow) - 0.02) / 0.3, 0.0, 1.0) : 1.0) - s.heard_gate) * glide;
     const double heard = s.heard_flow;
-    const double gate = s.volume * s.heard_gate;
+    // A worn habit plays the walk voices at 0.45 (about 7 dB down); the rush voices don't habituate.
+    const double gate = s.volume * s.heard_gate * (0.45 + 0.55 * static_cast<double>(s.novelty));
     const double main_a = 0.5 - 0.2 * s.swap;
     const double main_b = 0.3 + 0.2 * s.swap;
     // Rushing brings in the rush voices; they fade with agitation once the hand settles.
@@ -809,7 +875,7 @@ inline void frame(MayaFlux::Kriya::Chimera& c, Controls& s)
     }
     p.trail_count = v.trail_count;
     p.trail_head = v.trail_head;
-    p.mode = s.mode | ready | (s.overlay ? 1U << 10U : 0U);
+    p.mode = s.mode | ready | (s.overlay ? 1U << 10U : 0U) | (s.overlay && s.meters ? 1U << 12U : 0U);
     p.pen = { v.pos.x, v.pos.y, touch, v.hover };
     p.tilt = { v.tilt.x, v.tilt.y, v.tilt_play.x, v.tilt_play.y };
     p.motion = { v.velocity.x, v.velocity.y, s.speed, s.curvature };
@@ -892,6 +958,7 @@ void compose()
                 state->imu_angle[i].store(*value);
         state->imu_messages.fetch_add(1);
     }, "imu");
+    state->meters = std::getenv("TUNNEL_DEBUG") != nullptr;
     if (const char* time = std::getenv("TUNNEL_TIME"); time && std::string_view(time) == "free")
         state->pen_time = false;
 
